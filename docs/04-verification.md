@@ -3028,4 +3028,50 @@ B1/B2 合成 olcen sha 基线（B2 on 合成 `9105733f…`、真实 `59aa7709…
 
 **命令**：见 `artifacts/k1c-compare.md` §4.0 与 §15.1。**偏差表 v14（D46–D54，只加不改）** 见 `artifacts/k1c-compare.md` §7 与 `artifacts/k1c-ladder.md` §7。
 
+---
+
+## V105 · K2 连音/过渡：跨音符特征域 morph（oto `overlap`/`consonant`/`cutoff` **首次启用**；核零改动）
+
+**断言**：跨音符过渡可由**特征域 morph**（新增 `Transition`：sp/ap 在**功率域插值** + f0 **连续插值曲线** + 辅音时长控制）实现，驱动量 = oto 三字段；**不带 `--legato` 时 `Transition` 零调用** ⇒ 单音符路径逐位不变（L1 锚）。**`--glide` 语义（裁K2-2 / K2-C1）** = 叠加在基础 f0 插值曲线上的**装饰弯**（默认 0；低频扰动，音分）；基础插值带宽属曲线定义层（`TransConfig.BasePortamentoCents`）。
+
+**手段**：`tools/OuLive.SynthSpike`（新增 `Transition.cs` + `ReportK2.cs` + `Harness`/`Program` 扩展）。硬边界：`Modulator.cs`/`HarmonicKernel.cs`/`Dsp.cs`/`SynthKernel.cs`/`PulseKernel.cs`/`engine/`/`shared/`/`plugin/`/`docs/10`/`docs/11` **`git diff HEAD` 空**（红线，见 `artifacts/k2-compare.md` §16 的实测 git）；**禁止音频域交叉淡化**（V33/V34 路线，未采用）。
+
+**发布方裁K2（§10，2026-10-15）已落地**：四条判据异议全部成立并采纳 —— 裁K2-1（L1 锚=可复现客观锚，登记发布方引用错误 D60）、裁K2-2（`--glide` 装饰弯重定义 D61）、裁K2-3（L3 双口径：morph 窗相对门 + 稳态段绝对带 D62）、裁K2-4（L4 相对门 + 非相消证据 D63）、裁K2-5（L7 采纳 + D54 教训 D64）。偏差表 **v16（D60–D64，只加不改）** 见 `artifacts/k2-compare.md` §14。
+
+**实测（两音源，legato `67,62,60`，每音 800 ms；构建指纹与逐条命令见 `artifacts/k2-compare.md` / `k2real-compare.md`）**：
+
+| 项 | 合成音源 | 真实音源（重音テト単独音） | 判定 |
+|---|---|---|---|
+| oto 三字段（首次启用，逐音符打印） | `overlap=60 consonant=50 cutoff=30` ms | `overlap=20 consonant=56 cutoff=73` ms | — |
+| L1 单音符逐位锚（off / d0.6 / d4，5 行） | 全 ✅（与 K1c 库内锚 / K2 编码前 `k2-anchor-single-*` 逐位相等） | 全 ✅ | ✅ |
+| L2 确定性（两次 / 分块==整段 / Reset；legato 同） | 全 ✅ 逐位 | 全 ✅ 逐位 | ✅ |
+| L3 morph 窗**相对可控性门**（裁K2-3；谱步进中位/峰值 ≤ 断奏同位置×0.5） | 中位 **0.030** / 峰值 **0.109** ✅ | 中位/峰值 **0.222** ✅ | ✅ |
+| L3 稳态段（morph 后）绝对带 [0.3,3]×典型（K1 B3 原样，mod on） | **0.957 / 0.670** ✅ | **1.193 / 1.218** ✅ | ✅ |
+| L3 旧口径（音频域，孤立音符门，**已废**；作对照） | 7.194 / 4.394 ❌ | 5.965 / 3.252 ❌ | 见裁K2-3 |
+| L4 **相对凹陷门**（裁K2-4；morph 凹陷 ≤ 断奏同位置×1.2） | **23.25% / 20.91%** vs 断奏 99.64% / 99.43% ⇒ 比 0.233 / 0.210 ✅ | **14.86% / 10.12%** vs 断奏 90.48% / 91.83% ⇒ 比 0.164 / 0.110 ✅ | ✅ |
+| L4 **非相消证据**（morph 窗五分点谐波线连续性；「凭空消失」=0 才合格） | **0** ✅ | **0** ✅ | ✅ |
+| L5 f0 曲线偏差（特征域，bend-test 同源；基础插值 + `--glide`=0） | **0.0000** 音分（12 帧）✅ | **0.0000** 音分（4 帧）✅ | ✅ |
+| L6 `--cons-stretch` 扫 {0.5,1,2} 起步谱形差 | 0.650 / 0.000 dB ✅ | 0.000 / 0.000 dB ✅ | ✅ |
+| L7 Jensen/相干影响面清单 + 闭式模型**重新推导** | 清单齐；探针残差 **−1.709 dB**（相干项必需；谐波侧 −0.08 dB） | 清单齐；探针残差 **−1.336 dB** | ✅（裁K2-5 采纳） |
+| L8 回归四连 | build / verify-abi / selftest / cross-lang **全 0** | — | ✅ |
+| L9 素材零重渲（裁K2-2：`--glide` 语义落地前后 sha 对照） | legato/AB/锚 **全部逐位相等 ⇒ 音频零变** | 同左 | ✅ |
+
+**关键实测结论（职责分离）**：
+
+1. **morph 确实降低边界事件（融合的量化真身）**：特征域断奏（零过渡）边界步进 = **0.9998**（真实 0.9178），morph 窗内步进峰值 = **0.1087**（真实 0.222）⇒ **0.109× / 0.222×**（§5.1）。裁K2-3 据此把 morph 窗判据从「孤立音符稳态门」改为**相对可控性门 ≤ 断奏同位置×0.5**；**稳态段**才用绝对带 [0.3,3]×典型（K1 B3）。
+2. **L4 凹陷归因 = 特征域谐波梳采样，不是核伪影、也不是音频域淡化**：逐帧「输出 RMS² vs 契约 `Σ_k A_k²/2`（`HarmPowerOf`）」比值 ≈ 常数（±1.2 dB）⇒ 核忠实复现特征；凹陷来自 `sp` 的谐波梳采样 `Σ_k S_k`（`b0=round(k·f0·N/fs)`）随 f0 扫过窄共振峰。裁K2-4 把门改为**相对门 ≤ 断奏同位置×1.2** + **非相消证据**（五分点谐波线连续移动、消失帧 = 0）。真实源 10–15% 凹陷可闻性 → **L9 所有者裁定**。
+3. **`--glide` 重定义后音频零变**：`--glide` 默认 120→**0**（装饰弯），基础插值带宽抽到 `TransConfig.BasePortamentoCents=120` ⇒ `--glide=0` 下曲线 = 纯基础插值 ⇒ legato/AB 素材与锚文件 sha **逐位不变**（§13.5）。**仅改 `Transition.cs`（曲线定义层）+ `ReportK2.cs`（量测口径）**，核/Modulator/门值文件零触碰。
+4. **给 K3 的记录（K3 任务书必引）**：① **锚规则** = 最近一次已关闭任务的**可复现渲染（附完整命令）**，不指历史文件名（裁K2-1）；② **D54 闭式模型不可复用**（morph 窗内 `HarmPower_f` 不再 ∝ `(1−ap_f)`），K2 重新推导残差 = 谐波 0.08 dB / 噪声 ~1.7 dB，**相干项必须显式建模**（否则再偏 2.17 dB）；③ **K2-C1 契约口径**（基础插值 + 装饰弯）。详见 `artifacts/k2-compare.md` §18。
+
+**命令**：
+```powershell
+dotnet run --project tools\OuLive.SynthSpike -c Release --no-build -- --voicebank "testdata\synth-voicebank" --lyric "a" --art-prefix k2 --k2-report --k2-ms 800
+dotnet run --project tools\OuLive.SynthSpike -c Release --no-build -- --voicebank "D:\OpenUtau-win-x64\Singers\重音テト単独音" --lyric-file "artifacts\k0-lyric-a.txt" --k2-report --art-prefix k2real --k2-ms 800
+dotnet run --project tools\OuLive.SynthSpike -c Release --no-build -- --voicebank "testdata\synth-voicebank" --lyric "a" --legato "67,62,60" --ms 800 --assert-equal chunk,whole   # 退出码 0
+dotnet run --project tools\OuLive.SynthSpike -c Release --no-build -- --voicebank "testdata\synth-voicebank" --lyric "a" --legato "67,62,60" --ms 800 --assert-reset             # 退出码 0
+dotnet run --project tools\OuLive.SynthSpike -c Release --no-build -- --voicebank "testdata\synth-voicebank" --lyric "a" --art-prefix k2ab --k2-ab --k2-ms 800
+```
+
+> **V105 附注（K2 补证轮，2026-10-15）**：补证轮在 `artifacts/k2-compare.md` / `k2real-compare.md` 追加 **契约偏差表 v17（D65：`--k2-report` 首跑误用默认 `--art-prefix k0` 覆盖 `artifacts/k0-compare.md` 的处置登记；D66：K2 命令 `--art-prefix` 改「显式要求」）** 与 **§19「ReportK2 重建验证」**（副本同源同构建重跑：`ReportK2.cs` 源哈希与编译产物哈希一致；同前缀重跑与交付件**只差时间戳/指纹**）。**V105 正文的实测数字未改动**（本轮不动核/Modulator/门值/素材）。
+
 

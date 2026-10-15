@@ -25,6 +25,9 @@ internal sealed class Options {
     public bool Help;
     /// <summary>报告产物前缀（默认 k0；两套音源分开跑时避免 wav 互相覆盖）。</summary>
     public string ArtPrefix = "k0";
+    /// <summary>`--art-prefix` 是否被**显式**指定。K2 命令（`--k2-report`/`--k2-ab`）要求显式给出：
+    /// 默认前缀 k0 会覆盖 `artifacts/k0-compare.md`（偏差表 v17 · D65/D66）。</summary>
+    public bool ArtPrefixSet;
     /// <summary>幅度口径：sqrt（默认，物理自洽：|H|=√sp、谐波幅度=√(2·带内功率)）| sum（任务书字面）。</summary>
     public string AmpConvention = "sqrt";
 
@@ -60,6 +63,22 @@ internal sealed class Options {
     /// <summary>`--k1c-continuity`：K1c 噪声流连续性自检（C2 新仪器）。</summary>
     public bool K1cContinuity;
 
+    // ---------------- K2（任务书 tasks/K2-连音过渡.md §3.1）
+    /// <summary>`--legato "<midi1>,<midi2>…"`：音符序列（MIDI 音高列表）；不传 = 单音符模式（L1 锚路径）。</summary>
+    public string? Legato;
+    /// <summary>`--overlap-ms <ms>`：morph 窗长（0 = 用 oto `overlap`；上限 80）。</summary>
+    public double OverlapMs;
+    /// <summary>`--glide <音分>`：**叠加在基础 f0 插值曲线上的装饰弯**（低频扰动，默认 0 = 无装饰；语义见 <see cref="TransConfig.GlideCents"/>，裁K2-2 / K2-C1）。</summary>
+    public double GlideCents = 0;
+    /// <summary>`--cons-stretch <0..2>`：辅音目标时长 = oto `consonant` × 该系数（默认 1）。</summary>
+    public double ConsStretch = 1;
+    /// <summary>`--k2-ab`：生成断奏（每音独立渲染）vs 连音（morph）成对 wav 素材。</summary>
+    public bool K2Ab;
+    /// <summary>`--k2-report`：跑 L1–L8 并写 artifacts\{prefix}-compare.md。</summary>
+    public bool K2Report;
+    /// <summary>`--k2-ms <ms>`：K2 场景的**每音符**长度（默认 800 ms；单音符 `--ms` 语义不变）。</summary>
+    public double K2Ms = 800;
+
     /// <summary>浅拷贝（爬梯轮用它为第二音源造一份独立的参数快照，不改动全局 <see cref="Program.Opt"/>）。</summary>
     internal Options Clone() => (Options)MemberwiseClone();
 }
@@ -93,6 +112,13 @@ public static class Program {
     static int Run(string[] args) {
         _opt = ParseArgs(args);
         if (_opt.Help) { PrintHelp(); return 0; }
+        // 防护（偏差表 v17 · D66 / D65）：K2 命令必须显式 --art-prefix —— 默认 k0 会覆盖 artifacts/k0-compare.md。
+        if ((_opt.K2Report || _opt.K2Ab) && !_opt.ArtPrefixSet) {
+            Console.Error.WriteLine("[拒绝运行] K2 命令（--k2-report / --k2-ab）必须显式指定 --art-prefix："
+                + "默认前缀 k0 会覆盖 artifacts/k0-compare.md（偏差表 v17 · D65/D66）。");
+            PrintHelp();
+            return 2;
+        }
         string root = FindRepoRoot();
         PrintFingerprint();
         BinHzSelfCheck();
@@ -115,6 +141,8 @@ public static class Program {
         if (_opt.K1Stats) return ReportK1.Probe(ctx);
         if (_opt.K1cProbe) return ReportK1.ProbeK1c(ctx);
         if (_opt.K1cContinuity) return ReportK1.Continuity(ctx);
+        if (_opt.K2Report) return ReportK2.Run(ctx);
+        if (_opt.K2Ab) return ReportK2.Ab(ctx);
         return SingleRun(ctx);
     }
 
@@ -156,7 +184,7 @@ public static class Program {
                 case "--seed": o.Seed = ulong.Parse(Value("--seed") ?? DefaultSeed.ToString()); break;
                 case "--report": o.Report = true; break;
                 case "--k1-stats": o.K1Stats = true; break;
-                case "--art-prefix": o.ArtPrefix = Value("--art-prefix") ?? "k0"; break;
+                case "--art-prefix": o.ArtPrefix = Value("--art-prefix") ?? "k0"; o.ArtPrefixSet = true; break;
                 case "--amp-convention": o.AmpConvention = Value("--amp-convention") ?? "sum"; break;
                 case "--sustain-mod": o.SustainMod = Value("--sustain-mod") ?? "off"; break;
                 case "--mod-depth": o.ModDepth = double.Parse(Value("--mod-depth") ?? "0.6"); break;
@@ -173,13 +201,28 @@ public static class Program {
                 case "--k1-ladder-alt-voicebank": o.K1LadderAltVoicebank = Value("--k1-ladder-alt-voicebank"); break;
                 case "--k1-ladder-alt-lyric": o.K1LadderAltLyric = Value("--k1-ladder-alt-lyric"); break;
                 case "--k1-ladder-alt-lyric-file": o.K1LadderAltLyricFile = Value("--k1-ladder-alt-lyric-file"); break;
+                case "--legato": o.Legato = Value("--legato"); break;
+                case "--overlap-ms": o.OverlapMs = double.Parse(Value("--overlap-ms") ?? "0"); break;
+                case "--glide": o.GlideCents = double.Parse(Value("--glide") ?? "0"); break;
+                case "--cons-stretch": o.ConsStretch = double.Parse(Value("--cons-stretch") ?? "1"); break;
+                case "--k2-ab": o.K2Ab = true; break;
+                case "--k2-report": o.K2Report = true; break;
+                case "--k2-ms": o.K2Ms = double.Parse(Value("--k2-ms") ?? "800"); break;
             }
         }
-        if (!o.Help && !o.Report && !o.ListAliases && !o.K1Report && !o.K1Ab && !o.K1Stats && !o.K1Ladder && !o.K1cProbe && !o.K1cContinuity) {
+        if (o.Legato != null) {
+            if (o.Synth is "classic" or "pulse") throw new ArgumentException("--legato 只走 harmonic 核（任务书 §1：全部过同一核管线）");
+            o.Synth = "harmonic";
+        }
+        if (!o.Help && !o.Report && !o.ListAliases && !o.K1Report && !o.K1Ab && !o.K1Stats && !o.K1Ladder && !o.K1cProbe
+            && !o.K1cContinuity && !o.K2Report && !o.K2Ab && o.Legato == null) {
             if (o.Synth is not ("classic" or "pulse" or "harmonic")) {
                 throw new ArgumentException("必须指定 --synth {classic,pulse,harmonic}");
             }
         }
+        if (o.ConsStretch < 0 || o.ConsStretch > 2) throw new ArgumentException("--cons-stretch 必须在 0..2（任务书 §3.1）");
+        if (o.OverlapMs < 0) throw new ArgumentException("--overlap-ms 不得为负（0 = 用 oto overlap）");
+        if (o.GlideCents < 0) throw new ArgumentException("--glide 不得为负（音分）");
         if (o.SustainMod is not ("off" or "on")) throw new ArgumentException("--sustain-mod 只支持 off / on");
         // B12 爬梯轮（tasks/K1 §13/§14）：深度扫描需要 --mod-depth ∈ {1,2,4,8} ⇒ 上界由 1 放宽到 8。
         // 深度缩放实现语义**未改**（Modulate 仍按 _cfg.Depth 线性缩放 + 随 depth 缩放的硬钳位）；仅放宽 CLI 校验。
@@ -213,6 +256,7 @@ public static class Program {
           --assert-reset         渲 1 s → Reset → 再渲同 1 s，逐位相等（仅 pulse/harmonic）
           --rate {44100,48000}   默认 44100
           --out <wav>            默认 artifacts/k0.wav
+          --art-prefix <pfx>     报告/AB 产物前缀（默认 k0）；**K2 命令必须显式给出**（见偏差表 v17 D65/D66）
           --seed <n>             RNG 基种子（默认固定常量）
           --amp-convention {sqrt,sum}  幅度口径（默认 sqrt = 物理自洽：|H|=√sp、谐波幅度=√(2·带内功率)；sum = 任务书字面）
           --sustain-mod {off,on}  K1 延音活气（默认 off = 与 K0 逐位一致；on = 特征域慢调制）
@@ -227,6 +271,13 @@ public static class Program {
           --k1-ab                K1：生成 B11 听感 AB 成对 wav（off/on 各 4 s；--k1-ab-ms 可调）
           --k1-ladder            K1：B12 爬梯轮——深度扫描 {1,2,4,8} + 成对素材 + 逐档客观数字，写 artifacts\k1c-ladder.md
           --k1c-continuity       K1c：噪声流连续性自检（帧界 ±2 样本 vs 随机位置的 |Δ| 分布，p95 比 ≤1.2）
+          --legato "<p1>,<p2>[,…]"  K2：音符序列（MIDI 音高），走跨音符特征域 morph；不传 = 单音符模式（L1 锚）
+          --overlap-ms <ms>      K2：morph 窗长（0 = 用 oto overlap；上限 80；默认 0）
+          --glide <音分>         K2：叠加在基础 f0 插值曲线上的**装饰弯**（低频扰动；默认 0 = 无装饰）
+          --cons-stretch <0..2>  K2：辅音目标时长 = oto consonant × 该系数（默认 1）
+          --k2-ms <ms>           K2：场景中**每音符**长度（默认 800；单音符 --ms 语义不变）
+          --k2-report            K2：跑 L1–L8 并写 artifacts\{prefix}-compare.md（**须显式 --art-prefix**）
+          --k2-ab                K2：生成断奏 vs 连音成对 wav（两音源、2/4 音符双场景；**须显式 --art-prefix**）
           --k1-ladder-alt-voicebank <dir>   爬梯报告一并测量的第二音源目录（默认不测）
           --k1-ladder-alt-lyric <别名>      第二音源别名
           --k1-ladder-alt-lyric-file <文件> 第二音源别名文件（UTF-8）
@@ -400,8 +451,98 @@ public static class Program {
         return Math.Max(1, (int)Math.Round(_opt.ChunkMs / frameMs));
     }
 
+    // ------------------------------------------------------------------ K2 连音
+    /// <summary>
+    /// K2：造连音链并渲染（整段 / 分块两条路径，同一 <see cref="Harness.RenderChain"/> 语义）。
+    /// <paramref name="mod"/> = null ⇒ 完全不走调制（K2 主配置；morph 与调制分离）。
+    /// </summary>
+    internal static RenderStats RenderLegato(Context ctx, int rate, double noteMs, bool whole, int chunk,
+                                             out Transition.ChainInfo info, out Transition tr,
+                                             bool withMod = false) {
+        var notes = Legato.Notes(ctx, rate, noteMs);
+        tr = new Transition(Legato.Config(ctx, _opt));
+        var chain = tr.BuildChain(notes, out info);
+        SustainModulator? mod = null;
+        if (withMod && _opt.SustainMod == "on") {
+            mod = Harness.ModulatorFor(ctx, chain.Length + 4, 0);
+        }
+        var cfg = ctx.CfgFor(rate);
+        var kernel = Harness.Create("harmonic", cfg, _opt.Seed,
+                                    whole ? chain.Length + 4 : Math.Max(4, chunk + 4), 1.0, CliGain,
+                                    _opt.AmpConvention == "sqrt");
+        try {
+            return Harness.RenderChain(kernel, chain, cfg.HopSize, rate, whole, chunk, mod);
+        } finally {
+            kernel.Dispose();
+        }
+    }
+
+    static int LegatoRun(Context ctx) {
+        if (_opt.AssertEqual) return LegatoAssertEqual(ctx);
+        if (_opt.AssertReset) return LegatoAssertReset(ctx);
+        int rate = _opt.Rate;
+        int chunk = ChunkFrames(ctx);
+        var st = RenderLegato(ctx, rate, _opt.Ms, whole: true, chunk, out var info, out var tr, withMod: true);
+        string outPath = string.IsNullOrEmpty(_opt.Out) ? Path.Combine(ctx.Root, "artifacts", "k2.wav") : _opt.Out;
+        if (!Path.IsPathRooted(outPath)) outPath = Path.Combine(ctx.Root, outPath);
+        AudioIo.WriteMonoFloat(outPath, st.Samples, rate);
+        Console.WriteLine();
+        Console.WriteLine($"== K2 连音（--legato \"{_opt.Legato}\"，{info.NoteLengths.Count} 音符，每音 {_opt.Ms:F0} ms） ==");
+        Legato.PrintOto(ctx, s => Console.WriteLine(s), Legato.Notes(ctx, rate, _opt.Ms));
+        Console.WriteLine($"  morph 窗（oto 三字段首次启用；逐边界）：");
+        Legato.PrintWindows(tr, info, s => Console.WriteLine(s));
+        Console.WriteLine($"  合成链 {info.TotalFrames} 帧（{info.TotalFrames * ctx.CfgFor(rate).FrameMs:F0} ms），" +
+                          $"调制 --sustain-mod {_opt.SustainMod}（on 时 SustainStartFrame=0，全链作用）");
+        PrintStats("harmonic", st, CliGain);
+        Console.WriteLine($"  输出            {outPath}");
+        return 0;
+    }
+
+    static int LegatoAssertEqual(Context ctx) {
+        int rate = _opt.Rate, chunk = ChunkFrames(ctx);
+        var a = RenderLegato(ctx, rate, _opt.Ms, whole: false, chunk, out _, out _, withMod: true);
+        var b = RenderLegato(ctx, rate, _opt.Ms, whole: true, chunk, out _, out _, withMod: true);
+        bool equal = a.Sha == b.Sha;
+        Console.WriteLine($"== K2 分块 == 整段（连音，chunk={chunk} 帧 = {_opt.ChunkMs:F0} ms，--sustain-mod {_opt.SustainMod}） ==");
+        Console.WriteLine($"  分块 {a.Samples.Length} 样本 sha256={a.Sha}");
+        Console.WriteLine($"  整段 {b.Samples.Length} 样本 sha256={b.Sha}");
+        Console.WriteLine(equal ? "  → 逐位相等 ✓" : "  → **不相等** ✗");
+        return equal ? 0 : 2;
+    }
+
+    static int LegatoAssertReset(Context ctx) {
+        int rate = _opt.Rate;
+        var notes = Legato.Notes(ctx, rate, _opt.Ms);
+        var tr = new Transition(Legato.Config(ctx, _opt));
+        var chain = tr.BuildChain(notes, out _);
+        var cfg = ctx.CfgFor(rate);
+        SustainModulator? mod = _opt.SustainMod == "on" ? Harness.ModulatorFor(ctx, chain.Length + 4, 0) : null;
+        var kernel = Harness.Create("harmonic", cfg, _opt.Seed, chain.Length + 4, 1.0, CliGain,
+                                    _opt.AmpConvention == "sqrt");
+        var frames = mod == null ? chain : Harness.ModulateFrames(mod, chain, (double)cfg.HopSize / rate);
+        int samples = chain.Length * cfg.HopSize;
+        var y1 = new float[samples];
+        kernel.Push(frames);
+        int t = 0;
+        while (t < samples) { int got = kernel.Render(y1.AsSpan(t)); if (got == 0) break; t += got; }
+        kernel.Reset();
+        var y2 = new float[samples];
+        kernel.Push(frames);
+        t = 0;
+        while (t < samples) { int got = kernel.Render(y2.AsSpan(t)); if (got == 0) break; t += got; }
+        kernel.Dispose();
+        string s1 = AudioIo.Sha256(y1), s2 = AudioIo.Sha256(y2);
+        bool equal = s1 == s2;
+        Console.WriteLine($"== K2 Reset 可重渲（连音，{chain.Length} 帧 = {chain.Length * cfg.FrameMs:F0} ms） ==");
+        Console.WriteLine($"  首次     {s1}");
+        Console.WriteLine($"  Reset 后 {s2}");
+        Console.WriteLine(equal ? "  → 逐位相等 ✓" : "  → **不相等** ✗");
+        return equal ? 0 : 2;
+    }
+
     // ------------------------------------------------------------------ 单跑
     static int SingleRun(Context ctx) {
+        if (_opt.Legato != null) return LegatoRun(ctx);
         if (_opt.AssertEqual) return AssertEqual(ctx);
         if (_opt.AssertReset) return AssertReset(ctx);
         int rate = _opt.Rate;

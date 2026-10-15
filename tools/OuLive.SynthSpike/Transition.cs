@@ -1,0 +1,364 @@
+namespace OuLive.SynthSpike;
+
+/// <summary>
+/// oto 三字段（**K2 首次启用**）——UTAU 语义（`docs/09`：`offset, consonant(固定範囲), cutoff, preutterance, overlap`）：
+///   · <see cref="OverlapMs"/>   = 前音元音尾巴与后音头（辅音/元音）的**交叉窗**（morph 窗长来源）；
+///   · <see cref="ConsonantMs"/> = **固定範囲**（固定时长辅音段），K2 用它做辅音时长目标；
+///   · <see cref="CutoffMs"/>    = 尾部收束位置（本任务**仅诊断打印**，不做强断言，§3.2）。
+/// 三字段都是**逐音符**从 oto 取（不是整段统计），见 `Harness.Legato`。
+/// </summary>
+public readonly record struct OtoTransFields(double OverlapMs, double ConsonantMs, double CutoffMs);
+
+/// <summary>
+/// K2 过渡（跨音符特征域 morph）的**全部曲线参数** —— 与 `ModConfig` 同一纪律：
+/// **<see cref="Transition"/> 内不得出现裸魔数**，每条曲线/钳位的数值都从这里取。
+/// </summary>
+public sealed class TransConfig {
+    /// <summary>帧步长（ms）——与核帧网格一致（hop/fs），由 Harness 从 `RenderConfig` 填入。</summary>
+    public double FrameMs = 10.0;
+    /// <summary>morph 窗长**上限**（ms）：任务书 §3.1「`--overlap-ms` 默认 0 = 用 oto overlap；上限 80」。</summary>
+    public double MaxWindowMs = 80.0;
+    /// <summary>morph 窗长下限（ms）——保证窗内至少 1 帧。</summary>
+    public double MinWindowMs = 10.0;
+    /// <summary>`--overlap-ms`：morph 窗长覆盖值（≤0 ⇒ 用 oto `overlap`；&gt;0 ⇒ 覆盖）。</summary>
+    public double OverlapOverrideMs = 0.0;
+    /// <summary>
+    /// **基础 f0 插值曲线（L5 判据本体）的过渡带宽**（音分；曲线定义层，**非 CLI 旋钮**）。
+    /// 基础 morph 曲线 = **从 f0_prev 连续插值到 f0_next**（平滑、单调、端点严格取值）；
+    /// 过渡集中在一个居中带宽 <c>w = clamp(BasePortamentoCents/|Δ|, MinWidthFraction, 1)</c> 内完成。
+    /// 取默认 120 与**裁定前默认输出一致** ⇒ `--glide` 默认 0 时音频逐位不变（裁K2-2 / K2-C1）。
+    /// </summary>
+    public double BasePortamentoCents = 120.0;
+
+    /// <summary>
+    /// `--glide`：**附加在基础插值曲线之上的装饰弯**（低频扰动；默认 0 = 无装饰；单位音分）。
+    /// 契约口径登记 **K2-C1**（裁K2-2）：<c>f0(u) = f0_base(u) · 2^(GlideCents·D(u)/1200)</c>，
+    /// <c>D(u) = sin(2π·GlideCycles·u)</c>（低频、`u=0/1` 处为 0 ⇒ 不破坏 L5 端点性质）。
+    /// </summary>
+    public double GlideCents = 0.0;
+    /// <summary>装饰弯的低频周期数（默认 1 个完整低频弯）。</summary>
+    public double GlideCycles = 1.0;
+    /// <summary>`--cons-stretch`：辅音目标时长 = oto `consonant` × 该系数（任务书 §3.1）。</summary>
+    public double ConsStretch = 1.0;
+    /// <summary>`--cons-stretch` 合法域（任务书 §3.1：0..2）。</summary>
+    public double ConsStretchMin = 0.0, ConsStretchMax = 2.0;
+    /// <summary>过渡带宽占比下限（防止 |Δ| 巨大时过渡退化为 1 帧阶跃 —— 保持 smooth 语义）。</summary>
+    public double MinWidthFraction = 0.25;
+    /// <summary>
+    /// morph 窗长相对**相邻音符帧数**的上限占比：`W ≤ floor(min(n_prev,n_next) · 该值)`。
+    /// 保证 morph 窗替换后每个音符仍留下至少 `1 − 2×该值` 的自身帧（缺省 1/3 ⇒ 中间段 ≥ 1/3）。
+    /// </summary>
+    public double MaxWindowNoteFraction = 1.0 / 3.0;
+    /// <summary>`ap` 的物理上限硬顶（比例量纲 ⇒ ≤1；与 `ModConfig.ApHardCeiling` 同值 0.99）。</summary>
+    public double ApCeiling = 0.99;
+    /// <summary>诊断打印。</summary>
+    public bool Verbose = true;
+}
+
+/// <summary>
+/// K2 过渡核（任务书 §3.2）：**跨音符特征域 morph** —— sp/ap 在**特征域插值**（不是音频域交叉淡化，
+/// V33/V34 淘汰路线明令禁止）、f0 走**滑音曲线**、辅音按 oto `consonant × cons-stretch` 压缩/拉伸进 morph 窗。
+///
+/// 构造性质：
+///   1. **确定性**：输出是 (输入帧链, oto 字段, TransConfig) 的纯函数，无任何全局状态/时间/RNG
+///      ⇒ 分块==整段、两次运行逐位相等（L2）；
+///   2. **零整段统计**（docs/10 §4.7 同源教训）：只看**边界两侧的局部帧**与配置，
+///      不读任何整段/窗内统计量（没有 V49/V52/V54 那类「源素材走帧」的启发式）；
+///   3. **无音频域交叉淡化**：morph 只改 PFrame 的 (f0, sp, ap)，音频一律由**同一核管线**生成；
+///   4. **凸性登记**：sp 在线性**功率**域插值、ap 线性插值；核随后做 √（幅度）与 ap/(1−ap)（噪声功率）
+///      两次**非线性**变换 ⇒ 均值型量测的 Jensen 间隙（K1c §16 清单，见报告 §10）。
+/// </summary>
+public sealed class Transition {
+    readonly TransConfig _c;
+    readonly List<float[]> _pools = new();
+    readonly List<MorphLog> _log = new();
+
+    public Transition(TransConfig cfg) => _c = cfg;
+
+    public TransConfig Config => _c;
+    /// <summary>逐 morph 窗的**逐帧**登记（报告「morph 窗逐帧 sp/ap 对比」的数据来源）。</summary>
+    public IReadOnlyList<MorphLog> Log => _log;
+    /// <summary>最近一次组装的链信息（供报告取段边界）。</summary>
+    public ChainInfo LastChain { get; private set; } = new();
+
+    /// <summary>一条参与连音的**音符**：自身完整帧链（单音符路径产出）+ 音高 + oto 三字段。</summary>
+    public sealed class NoteChain {
+        public int Tone;
+        public double NominalF0;
+        public required PFrame[] Frames;
+        public OtoTransFields Oto;
+        public string Alias = "";
+    }
+
+    /// <summary>morph 窗的逐帧登记（数值全部来自本模块，不是报告推断）。</summary>
+    public sealed class MorphLog {
+        public int WindowIndex;
+        public int StartFrame, Frames;
+        public double OverlapMs, ConsonantMs, CutoffMs;
+        public double F0Prev, F0Next, DeltaCents, WidthFraction;
+        /// <summary>本窗生效的装饰弯幅度/周期数（裁K2-2 / K2-C1；默认 0 / 1）。</summary>
+        public double GlideCents, GlideCycles;
+        /// <summary>逐帧插值参数 u∈(0,1)、交叉权重 c（sp/ap）、f0 曲线后的值（Hz）、ap。</summary>
+        public double[] U = [], Cross = [], F0 = [], Ap = [];
+        /// <summary>逐帧取用的**前音尾帧**索引 / **后音头帧**索引（源帧坐标）。</summary>
+        public int[] PrevIndex = [], NextIndex = [];
+    }
+
+    /// <summary>整条连音链的段边界（报告定位 morph 窗用）。</summary>
+    public sealed class ChainInfo {
+        public int TotalFrames;
+        /// <summary>每段的 [起始帧, 帧数)：note / morph 交替。</summary>
+        public List<(string Kind, int NoteIndex, int Start, int Frames)> Segments = new();
+        /// <summary>morph 窗在合成链里的 [起, 止) 帧区间。</summary>
+        public List<(int Start, int End)> MorphWindows = new();
+        /// <summary>每个音符的 oto 三字段（逐音符打印用）。</summary>
+        public List<(string Alias, int Tone, double OverlapMs, double ConsonantMs, double CutoffMs)> Oto = new();
+        public List<int> NoteLengths = new();
+    }
+
+    // ------------------------------------------------------------------ 窗长
+    /// <summary>
+    /// morph 窗长（帧）：`--overlap-ms` &gt; 0 时覆盖 oto `overlap`；否则用 oto `overlap`。
+    /// 钳位到 [MinWindowMs, MaxWindowMs]（任务书 §3.1「上限 80」）。
+    /// </summary>
+    public int WindowFrames(double overlapMs) {
+        double ms = _c.OverlapOverrideMs > 0 ? _c.OverlapOverrideMs : overlapMs;
+        ms = Math.Clamp(ms, _c.MinWindowMs, _c.MaxWindowMs);
+        return Math.Max(1, (int)Math.Round(ms / _c.FrameMs));
+    }
+
+    /// <summary>smoothstep（0..1 → 0..1）：单调、端点为 0/1、对称 —— 「平滑曲线」。</summary>
+    static double Smooth(double u) {
+        u = Math.Clamp(u, 0.0, 1.0);
+        return u * u * (3 - 2 * u);
+    }
+
+    /// <summary>f0 滑音曲线的「插值参数 u → 完成比例 S」：过渡带宽占比 w 居中。</summary>
+    double GlideShape(double u, double w) {
+        double lo = 0.5 - w / 2, hi = 0.5 + w / 2;
+        if (hi - lo < 1e-12) return u >= 0.5 ? 1.0 : 0.0;
+        return Smooth((u - lo) / (hi - lo));
+    }
+
+    /// <summary>基础插值过渡带宽占比 w ∈ [MinWidthFraction, 1]（|Δ| ≤ BasePortamentoCents ⇒ 全窗）。</summary>
+    double WidthFraction(double deltaCents) {
+        double a = Math.Abs(deltaCents);
+        if (a <= 1e-9) return 1.0;
+        if (_c.BasePortamentoCents <= 0) return 1.0;
+        return Math.Clamp(_c.BasePortamentoCents / a, _c.MinWidthFraction, 1.0);
+    }
+
+    /// <summary>装饰弯的**低频形状** D(u) ∈ [−1,1]，两端为 0（裁K2-2 / K2-C1）。</summary>
+    double DecorShape(double u) => Math.Sin(2 * Math.PI * _c.GlideCycles * u);
+
+    /// <summary>
+    /// **基础插值曲线**（L5 判据本体）：`f0(u) = f0_prev · 2^(Δ·S(u)/1200)`，`S = smoothstep`，带宽占比 w 居中。
+    /// </summary>
+    public static double PortamentoBase(double f0Prev, double f0Next, double u, double widthFraction) {
+        if (f0Prev <= 0) return f0Next;
+        double delta = 1200.0 * Math.Log2(Math.Max(1e-9, f0Next) / f0Prev);
+        double lo = 0.5 - widthFraction / 2, hi = 0.5 + widthFraction / 2;
+        double s = Smooth((u - lo) / (hi - lo));
+        return f0Prev * Math.Pow(2, delta * s / 1200.0);
+    }
+
+    /// <summary>
+    /// **完整契约曲线** = 基础插值 + 装饰弯（`--glide`）：`f0(u) = PortamentoBase(u) · 2^(decorCents·sin(2π·cycles·u)/1200)`。
+    /// `decorCents = 0` ⇒ 退化为纯基础插值（L5 端点严格取 f0_prev/f0_next）。
+    /// </summary>
+    public static double F0Reference(double f0Prev, double f0Next, double u, double widthFraction,
+                                     double decorCents, double decorCycles) {
+        double b = PortamentoBase(f0Prev, f0Next, u, widthFraction);
+        if (decorCents == 0) return b;
+        return b * Math.Pow(2, decorCents * Math.Sin(2 * Math.PI * decorCycles * u) / 1200.0);
+    }
+
+    // ------------------------------------------------------------------ 辅音时长控制
+    /// <summary>
+    /// 把后音**头段**映射成 morph 窗的目标帧索引序列（长度 w）。
+    /// 规则（任务书 §3.1/§3.2：`consonant` = 固定时长辅音段，按 `cons-stretch` 压缩/拉伸进 morph 窗）：
+    ///   · 自然辅音帧数 <c>Ca = round(consonant / frameMs)</c>；目标帧数 <c>Ct = clamp(round(Ca · stretch), 1, w)</c>；
+    ///   · 前 <c>Ct</c> 帧：把源辅音帧 [0, Ca) **线性重采样**到 Ct 帧（拉伸 stretch&gt;1 / 压缩 stretch&lt;1）；
+    ///   · 其余帧：从源辅音之后（元音起点）1:1 顺延。
+    /// 只有局部量（consonant、stretch、w、后音头帧），**无整段统计**。
+    /// </summary>
+    int[] HeadMap(double consonantMs, double stretch, int w, int nextLen) {
+        int ca = Math.Max(1, (int)Math.Round(consonantMs / _c.FrameMs));
+        int ct = (int)Math.Round(ca * stretch);
+        ct = Math.Clamp(ct, 1, w);
+        int caClamped = Math.Min(ca, nextLen);
+        var map = new int[w];
+        for (int j = 0; j < w; j++) {
+            if (j < ct) {
+                int s = (int)Math.Round(j * (double)caClamped / ct);
+                map[j] = Math.Clamp(s, 0, Math.Max(0, caClamped - 1));
+            } else {
+                int s = ca + (j - ct);
+                map[j] = Math.Clamp(s, 0, nextLen - 1);
+            }
+        }
+        return map;
+    }
+
+    // ------------------------------------------------------------------ §3.2：单边界 morph
+    /// <summary>
+    /// **接口契约 §3.2**：输入「前一 voice 尾帧 PFrame 序列 + 后一音符首帧序列 + oto 三字段 + 配置」，
+    /// 输出 **morph 窗的 PFrame 链**（W 帧，W = <see cref="WindowFrames"/>）。输出帧的 `Sp` 指向本模块
+    /// 自有行池（喂核时被 Push 立即拷贝）；`FrameIndex` 由调用方在组装时按**绝对位置**重编（本方法填 0）。
+    /// </summary>
+    public PFrame[] Morph(PFrame[] prev, PFrame[] next, OtoTransFields oto, int windowIndex, out MorphLog log)
+        => Morph(prev, next, oto, windowIndex, 0, out log);
+
+    /// <summary>同上，但允许调用方**显式给定窗长** <paramref name="forcedW"/>&gt;0（组装整条链时用，
+    /// 保证与 <see cref="BuildChain"/> 预算的段长一致）。</summary>
+    public PFrame[] Morph(PFrame[] prev, PFrame[] next, OtoTransFields oto, int windowIndex, int forcedW, out MorphLog log) {
+        if (prev.Length == 0 || next.Length == 0) throw new ArgumentException("Transition.Morph：前后帧序列都不得为空");
+        int w = forcedW > 0
+            ? Math.Max(1, Math.Min(forcedW, Math.Min(prev.Length, next.Length)))
+            : Math.Max(1, Math.Min(WindowFrames(oto.OverlapMs), Math.Min(prev.Length, next.Length)));
+        int spSize = prev[^1].Sp.Length;
+        if (next[0].Sp.Length != spSize) throw new ArgumentException("Transition.Morph：sp 长度不一致（帧网格契约）");
+
+        var head = HeadMap(oto.ConsonantMs, _c.ConsStretch, w, next.Length);
+        double f0Prev = NominalF0(prev);
+        double f0Next = NominalF0(next);
+        double delta = f0Prev > 0 && f0Next > 0 ? 1200.0 * Math.Log2(f0Next / f0Prev) : 0.0;
+        double width = WidthFraction(delta);
+
+        var pool = new float[(long)w * spSize];
+        _pools.Add(pool);
+        var outFrames = new PFrame[w];
+        var lg = new MorphLog {
+            WindowIndex = windowIndex, StartFrame = 0, Frames = w,
+            OverlapMs = oto.OverlapMs, ConsonantMs = oto.ConsonantMs, CutoffMs = oto.CutoffMs,
+            F0Prev = f0Prev, F0Next = f0Next, DeltaCents = delta, WidthFraction = width,
+            GlideCents = _c.GlideCents, GlideCycles = _c.GlideCycles,
+            U = new double[w], Cross = new double[w], F0 = new double[w], Ap = new double[w],
+            PrevIndex = new int[w], NextIndex = new int[w],
+        };
+
+        for (int j = 0; j < w; j++) {
+            int pi = Math.Max(0, prev.Length - w + j);
+            int ni = head[j];
+            double u = (j + 1.0) / (w + 1.0);
+            double c = Smooth(u);                       // sp/ap 交叉曲线（全窗）
+            double s = GlideShape(u, width);            // 基础 f0 插值曲线（带宽 w，曲线定义层）
+            var pa = prev[pi];
+            var nb = next[ni];
+            long rowAt = (long)j * spSize;
+            var sa = pa.Sp.Span;
+            var sb = nb.Sp.Span;
+            for (int b = 0; b < spSize; b++) pool[rowAt + b] = (float)((1 - c) * sa[b] + c * sb[b]);
+            double f0base = delta == 0 ? f0Prev : f0Prev * Math.Pow(2, delta * s / 1200.0);
+            double f0 = _c.GlideCents == 0 ? f0base
+                : f0base * Math.Pow(2, _c.GlideCents * DecorShape(u) / 1200.0);   // 装饰弯（--glide，默认 0）
+            double ap = (1 - c) * pa.Ap + c * nb.Ap;
+            var fr = new PFrame {
+                F0 = f0, Ap = Math.Clamp(ap, 0.0, _c.ApCeiling), FrameIndex = 0,
+                Sp = new ReadOnlyMemory<float>(pool, (int)rowAt, spSize),
+            };
+            outFrames[j] = fr;
+            lg.U[j] = u; lg.Cross[j] = c; lg.F0[j] = f0; lg.Ap[j] = fr.Ap;
+            lg.PrevIndex[j] = pi; lg.NextIndex[j] = ni;
+        }
+        log = lg;
+        _log.Add(lg);
+        return outFrames;
+    }
+
+    /// <summary>该音符链的标称音高：首次出现的浊音 f0（音符 f0 在窗口内恒定 = ToneToFreq）。</summary>
+    static double NominalF0(PFrame[] frames) {
+        for (int i = 0; i < frames.Length; i++) {
+            double f = frames[i].F0;
+            if (f > 0) return f;
+        }
+        return 0;
+    }
+
+    // ------------------------------------------------------------------ 组装整条链
+    /// <summary>
+    /// 把 N 个音符链组装成**一条连音帧链**：<c>note0[0..n0−W0) ++ morph0(W0) ++ note1[W0..n1−W1) ++ …</c>。
+    /// morph 窗**替换**边界两侧各 W 帧（不是插入 ⇒ 总长按 overlap 语义缩短，与 UTAU 一致）。
+    /// 输出帧的 `FrameIndex` = **绝对链序号**（= 核 RNG/相位键，构造上保证分块==整段）。
+    /// </summary>
+    public PFrame[] BuildChain(IReadOnlyList<NoteChain> notes, out ChainInfo info) {
+        if (notes.Count == 0) throw new ArgumentException("Transition.BuildChain：音符序列为空");
+        int k = notes.Count;
+        var w = new int[Math.Max(0, k - 1)];
+        for (int i = 0; i + 1 < k; i++) {
+            int cap = Math.Max(1, (int)(Math.Min(notes[i].Frames.Length, notes[i + 1].Frames.Length) * _c.MaxWindowNoteFraction));
+            w[i] = Math.Max(1, Math.Min(WindowFrames(notes[i + 1].Oto.OverlapMs), cap));
+        }
+
+        var infoOut = new ChainInfo();
+        int total = 0;
+        for (int i = 0; i < k; i++) {
+            int left = i > 0 ? w[i - 1] : 0;
+            int right = i + 1 < k ? w[i] : 0;
+            int middle = notes[i].Frames.Length - left - right;
+            if (middle < 1) throw new InvalidOperationException(
+                $"Transition：音符 {i} 太短（{notes[i].Frames.Length} 帧），放不下 morph 窗（left={left}, right={right}）");
+            total += middle;
+        }
+        for (int i = 0; i < w.Length; i++) total += w[i];
+
+        int spSize = notes[0].Frames[0].Sp.Length;
+        var pool = new float[(long)total * spSize];
+        _pools.Add(pool);
+        var chain = new PFrame[total];
+        int at = 0;
+
+        for (int i = 0; i < k; i++) {
+            var n = notes[i];
+            infoOut.Oto.Add((n.Alias, n.Tone, n.Oto.OverlapMs, n.Oto.ConsonantMs, n.Oto.CutoffMs));
+            infoOut.NoteLengths.Add(n.Frames.Length);
+            int left = i > 0 ? w[i - 1] : 0;
+            int right = i + 1 < k ? w[i] : 0;
+            int middle = n.Frames.Length - left - right;
+            int segStart = at;
+            for (int f = left; f < n.Frames.Length - right; f++) {
+                var src = n.Frames[f];
+                long rowAt = (long)at * spSize;
+                var sp = src.Sp.Span;
+                for (int b = 0; b < spSize; b++) pool[rowAt + b] = sp[b];
+                chain[at] = new PFrame {
+                    F0 = src.F0, Ap = src.Ap, FrameIndex = at,
+                    Sp = new ReadOnlyMemory<float>(pool, (int)rowAt, spSize),
+                };
+                at++;
+            }
+            infoOut.Segments.Add(("note", i, segStart, middle));
+
+            if (i + 1 < k) {
+                int mStart = at;
+                var morph = Morph(n.Frames, notes[i + 1].Frames, notes[i + 1].Oto, i, w[i], out var mlg);
+                for (int j = 0; j < morph.Length; j++) {
+                    var mf = morph[j];
+                    long rowAt = (long)at * spSize;
+                    var sp = mf.Sp.Span;
+                    for (int b = 0; b < spSize; b++) pool[rowAt + b] = sp[b];
+                    chain[at] = new PFrame {
+                        F0 = mf.F0, Ap = mf.Ap, FrameIndex = at,
+                        Sp = new ReadOnlyMemory<float>(pool, (int)rowAt, spSize),
+                    };
+                    at++;
+                }
+                mlg.StartFrame = mStart;
+                infoOut.Segments.Add(("morph", i, mStart, morph.Length));
+                infoOut.MorphWindows.Add((mStart, mStart + morph.Length));
+            }
+        }
+
+        infoOut.TotalFrames = total;
+        LastChain = infoOut;
+        info = infoOut;
+        return chain;
+    }
+
+    /// <summary>
+    /// 滑音曲线参考值（Hz），**旧签名保留为薄封装**（= <see cref="PortamentoBase"/>，纯基础插值，无装饰）：
+    /// u ∈ (0,1) 处 <c>f0 = f0_prev · 2^(Δ·S(u)/1200)</c>。新口径请用 <see cref="F0Reference"/>。
+    /// </summary>
+    public static double GlideReference(double f0Prev, double f0Next, double u, double widthFraction)
+        => PortamentoBase(f0Prev, f0Next, u, widthFraction);
+}

@@ -115,6 +115,29 @@ internal sealed class Context {
         return a;
     }
 
+    readonly Dictionary<(string, int), AnalyzedSample> _analyzedWav = new();
+    readonly Dictionary<string, OtoEntry?> _entries = new();
+
+    /// <summary>K2：按**任意 wav** 取分析（歌词轮换到不同别名时用；只读复用同一 <see cref="AnalysisCache"/>）。</summary>
+    public AnalyzedSample AnalyzedForWav(string wav, int rate) {
+        var key = (wav, rate);
+        if (!_analyzedWav.TryGetValue(key, out var a)) {
+            a = _cache.Get(wav, CfgFor(rate));
+            _analyzedWav[key] = a;
+        }
+        return a;
+    }
+
+    /// <summary>K2：按歌词取 oto 记录（缓存；解析不了退化为当前音符的 oto）。</summary>
+    public OtoEntry EntryFor(string lyric, int tone) {
+        string key = lyric + "\u0000" + tone;
+        if (!_entries.TryGetValue(key, out var e)) {
+            e = Bank.Lookup(lyric, tone);
+            _entries[key] = e;
+        }
+        return e ?? Entry;
+    }
+
     public SourceWindow Window(int rate) {
         if (_windows.TryGetValue(rate, out var w)) return w;
         var cfg = CfgFor(rate);
@@ -238,6 +261,76 @@ internal static class Harness {
             fr.Sp = new ReadOnlyMemory<float>(w.Sp, f * w.SpSize, w.SpSize);
             if (mod != null) buffer[i] = mod.Modulate(fr, f, f * frameSec);
         }
+    }
+
+    /// <summary>
+    /// K2：把一条**连音帧链**（<see cref="Transition.BuildChain"/> 产出）灌进核并渲染。
+    /// 与 <see cref="RenderKernel"/> **逐行同构**（同一累加环/同一位置键控 ⇒ 分块 == 整段是构造性质）。
+    /// <paramref name="mod"/> = null ⇒ 完全不走调制（K2 主配置用它隔离 morph）。
+    /// </summary>
+    public static RenderStats RenderChain(SynthKernel kernel, PFrame[] frames, int hop, int rate, bool whole,
+                                          int chunkFrames, SustainModulator? mod = null) {
+        int n = frames.Length;
+        var result = new float[(long)n * hop];
+        int blockFrames = whole ? n : Math.Max(1, chunkFrames);
+        var buffer = new PFrame[blockFrames];
+        for (int i = 0; i < buffer.Length; i++) buffer[i] = new PFrame();
+        double frameSec = (double)hop / rate;
+
+        void Fill(int start) {
+            for (int i = 0; i < buffer.Length; i++) {
+                int f = Math.Min(start + i, n - 1);
+                var fr = frames[f];
+                buffer[i] = mod != null ? mod.Modulate(fr, f, f * frameSec) : fr;
+            }
+        }
+
+        long alloc0 = GC.GetAllocatedBytesForCurrentThread();
+        long allocAtFirstChunk = 0;
+        int samplesAtFirstChunk = 0;
+        var sw = Stopwatch.StartNew();
+
+        if (whole) {
+            Fill(0);
+            kernel.Push(buffer);
+            int total = 0;
+            while (total < result.Length) {
+                int got = kernel.Render(result.AsSpan(total));
+                if (got == 0) break;
+                total += got;
+            }
+            allocAtFirstChunk = GC.GetAllocatedBytesForCurrentThread() - alloc0;
+            samplesAtFirstChunk = total;
+        } else {
+            bool first = true;
+            for (int start = 0; start < n; start += blockFrames) {
+                Fill(start);
+                kernel.Push(buffer);
+                int off = start * hop;
+                int need = Math.Min(blockFrames * hop, result.Length - off);
+                int written = 0;
+                while (written < need) {
+                    int got = kernel.Render(result.AsSpan(off + written, need - written));
+                    if (got == 0) break;
+                    written += got;
+                }
+                if (first) {
+                    first = false;
+                    allocAtFirstChunk = GC.GetAllocatedBytesForCurrentThread() - alloc0;
+                    samplesAtFirstChunk = off + written;
+                }
+            }
+        }
+        sw.Stop();
+        long alloc = GC.GetAllocatedBytesForCurrentThread() - alloc0;
+
+        return new RenderStats {
+            Samples = result, Fs = rate, Ms = sw.Elapsed.TotalMilliseconds,
+            AllocBytes = alloc, SteadyAllocBytes = alloc - allocAtFirstChunk,
+            SteadySeconds = (result.Length - samplesAtFirstChunk) / (double)rate,
+            Degraded = kernel.DegradedFrameCount, NonFiniteSp = kernel.NonFiniteSpCount,
+            Sha = AudioIo.Sha256(result),
+        };
     }
 
     /// <summary>classic 列：现行 WorldlineNative.Synthesize 封装（NoteRenderer），不换调用方式。</summary>
@@ -428,5 +521,97 @@ internal static class Harness {
         }
         if (cur.Length > 0) list.Add(cur.ToString());
         return list;
+    }
+}
+
+/// <summary>
+/// K2 连音：把「音符序列 + 歌词轮换 + oto 三字段」变成一条**单音符同源**的帧链，再交给 <see cref="Transition"/>
+/// 做跨音符特征域 morph。所有音符的帧都经 <see cref="NoteRenderer"/> → <see cref="SourceWindow.Build"/>
+/// 取得（与单音符路径**同一份特征来源**，本类不重写任何帧选择逻辑）。
+/// </summary>
+internal static class Legato {
+    /// <summary>`--legato "67,62,60"` → 音高序列。</summary>
+    public static int[] Tones(string spec) =>
+        spec.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Select(s => int.Parse(s, System.Globalization.CultureInfo.InvariantCulture)).ToArray();
+
+    /// <summary>
+    /// 歌词轮换表：`--lyric` 用**逗号/分号**分隔多个别名（不用空格 —— UTAU 的 VCV 别名本身含空格，
+    /// 如默认 `"e あ"`）；单个别名 ⇒ 所有音符共用（最常见）。
+    /// </summary>
+    public static string[] Lyrics(Options opt) {
+        var parts = opt.Lyric.Split([',', ';'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        return parts.Length == 0 ? [opt.Lyric] : parts;
+    }
+
+    /// <summary>从 CLI 造 TransConfig（帧步长取自 RenderConfig，保证与核网格一致）。</summary>
+    public static TransConfig Config(Context ctx, Options opt) {
+        var cfg = ctx.CfgFor(opt.Rate);
+        return new TransConfig {
+            FrameMs = cfg.FrameMs,
+            OverlapOverrideMs = opt.OverlapMs,
+            GlideCents = opt.GlideCents,
+            ConsStretch = opt.ConsStretch,
+        };
+    }
+
+    /// <summary>逐音符造链（音高来自 `--legato`，别名来自歌词表轮换；oto 三字段逐音符取）。</summary>
+    public static List<Transition.NoteChain> Notes(Context ctx, int rate, double ms) {
+        var opt = ctx.Opt;
+        if (string.IsNullOrEmpty(opt.Legato)) throw new InvalidOperationException("未给 --legato");
+        var tones = Tones(opt.Legato);
+        if (tones.Length == 0) throw new InvalidOperationException("--legato 音高列表为空");
+        var lyrics = Lyrics(opt);
+        var cfg = ctx.CfgFor(rate);
+        var list = new List<Transition.NoteChain>();
+        for (int i = 0; i < tones.Length; i++) {
+            string lyric = lyrics[i % lyrics.Length];
+            var entry = ctx.EntryFor(lyric, tones[i]);
+            var analyzed = ctx.AnalyzedForWav(ctx.Bank.WavPathOf(entry), rate);
+            double endMs = entry.CutoffMs > 0 ? -entry.CutoffMs : -entry.CutoffMs + entry.OffsetMs;
+            var spec = new NoteSpec {
+                Tone = tones[i], LengthMs = ms, OffsetMs = entry.OffsetMs, EndMs = endMs,
+                ConsonantMs = entry.ConsonantMs, PreutteranceMs = entry.PreutteranceMs,
+                Velocity = 1.0, Gain = ctx.Spec.Gain, PrerollFrames = ctx.Spec.PrerollFrames,
+            };
+            var r = new NoteRenderer(analyzed, cfg, spec);
+            var w = SourceWindow.Build(r, cfg, r.SustainRegion, analyzed.Sp);
+            var frames = new PFrame[w.Frames];
+            for (int f = 0; f < w.Frames; f++) {
+                frames[f] = new PFrame {
+                    F0 = w.F0[f], Ap = w.Ap[f], FrameIndex = f,
+                    Sp = new ReadOnlyMemory<float>(w.Sp, f * w.SpSize, w.SpSize),
+                };
+            }
+            list.Add(new Transition.NoteChain {
+                Tone = tones[i], NominalF0 = MusicMath.ToneToFreq(tones[i]),
+                Frames = frames,
+                Oto = new OtoTransFields(entry.OverlapMs, entry.ConsonantMs, entry.CutoffMs),
+                Alias = entry.Alias,
+            });
+        }
+        return list;
+    }
+
+    /// <summary>歌词表轮换 + oto 三字段的**可复制打印**（任务书 §6：oto 字段首次启用，先打印 per syllable）。</summary>
+    public static void PrintOto(Context ctx, Action<string> w, IReadOnlyList<Transition.NoteChain> notes) {
+        var lyrics = Lyrics(ctx.Opt);
+        w($"  歌词轮换表      {lyrics.Length} 个别名：[{string.Join(", ", lyrics.Select(x => $"\"{x}\""))}]（音符 i 用 lyrics[i % {lyrics.Length}]）");
+        for (int i = 0; i < notes.Count; i++) {
+            var n = notes[i];
+            w($"    音符 {i}: tone={n.Tone}（{MusicMath.ToneToFreq(n.Tone):F2} Hz） 别名 \"{n.Alias}\"  " +
+              $"oto: overlap={n.Oto.OverlapMs:F0} ms  consonant={n.Oto.ConsonantMs:F0} ms  cutoff={n.Oto.CutoffMs:F0} ms  " +
+              $"帧数={n.Frames.Length}");
+        }
+    }
+
+    /// <summary>morph 窗参数的可复制打印（每个边界一行）。</summary>
+    public static void PrintWindows(Transition tr, Transition.ChainInfo info, Action<string> w) {
+        for (int i = 0; i < tr.Log.Count; i++) {
+            var m = tr.Log[i];
+            w($"    窗 {i}（音符 {i}→{i + 1}）: W={m.Frames} 帧（overlap={m.OverlapMs:F0} ms，上限 {tr.Config.MaxWindowMs:F0}）  " +
+              $"f0 {m.F0Prev:F2} → {m.F0Next:F2} Hz（Δ={m.DeltaCents:F1} 音分，滑音带宽占比 w={m.WidthFraction:F3}，--glide={tr.Config.GlideCents:F0}）  " +
+              $"consonant={m.ConsonantMs:F0} ms × cons-stretch={tr.Config.ConsStretch:F2}  cutoff={m.CutoffMs:F0} ms  合成帧 [{m.StartFrame},{m.StartFrame + m.Frames})");
+        }
     }
 }
