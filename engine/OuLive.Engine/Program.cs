@@ -3,6 +3,7 @@ using OuLive.OpenUtau;
 using OuLive.Protocol;
 using OuLive.Render;
 using OuLive.Render.Testing;
+using OuLive.Synth;
 
 namespace OuLive.Engine;
 
@@ -20,6 +21,10 @@ namespace OuLive.Engine;
 public static class Program {
     public static int Main(string[] args) {
         Console.OutputEncoding = System.Text.Encoding.UTF8;
+        // **K3 §12 裁K3 / §3.1 失效安全第一条**：合成核开关必须在 `Options.Parse` **之前**拦截
+        // （解析器不认识这个环境变量，但它决定"走不走 new 态"⇒ 越早读越好、且要打印醒目配方）。
+        var synthKernel = SynthKernelState.FromEnvironment(out string? synthLog);
+        if (synthLog != null) Console.Error.WriteLine(synthLog);
         // 诊断模式必须在 `Options.Parse` **之前**：解析器不认识这个选项会直接报错退出。
         if (args.Contains("--dump-worldline") || args.Contains("--dump-type")) return DumpWorldlineSignatures(args);
         Options options;
@@ -30,6 +35,7 @@ public static class Program {
             PrintUsage();
             return 1;
         }
+        options.SynthKernel = synthKernel;
         if (options.Help) {
             PrintUsage();
             return 0;
@@ -170,6 +176,8 @@ public static class Program {
     }
 
     static int RunRenderRange(Options options) {
+        // K3 §12 裁K3 · P5：离线连音（new 态）走独立方法（复用 Transition 全链）。
+        if (!string.IsNullOrEmpty(options.Legato)) return RunRenderRangeLegato(options);
         // **离线渲染也要能指定歌词**（V56）：真机用的是 VCV 别名（如 `e あ`），
         // 而这里原来写死 `Lookup("a", tone)` ⇒ 我所有离线验证其实跑的都是**另一条 oto**
         // （`- aG4`）✗，根本验证不到用户真正听到的路径 —— 这就是"本地无法复现"的原因之一。
@@ -246,7 +254,9 @@ public static class Program {
             double end = entry.CutoffMs > 0 ? -entry.CutoffMs : -entry.CutoffMs + entry.OffsetMs;
             var spec = new NoteSpec {
                 Tone = tone, LengthMs = lenMs, OffsetMs = entry.OffsetMs, EndMs = end,
-                ConsonantMs = entry.ConsonantMs, PreutteranceMs = entry.PreutteranceMs, Gain = 0.7,
+                ConsonantMs = entry.ConsonantMs, PreutteranceMs = entry.PreutteranceMs,
+                // K3 §12 裁K3 · P7：增益与"起点覆盖"都可由 CLI 给（默认 0.7 / 原 atMs ⇒ classic 零变化）。
+                Gain = options.NoteGain,
                 // **M3：离线渲染也要能设置音色参数**，否则无法证明 CC/参数真的作用到音色。
                 // `--params "tension,breathiness,voicing,gender"`（0..1）。默认 = worldline 中性值。
                 Tension = options.Params[0],
@@ -267,13 +277,14 @@ public static class Program {
                     : null,
             };
             var renderer = new NoteRenderer(analyzed, cfg, spec);
-            using var stream = new StreamingNoteRenderer(renderer, 1);
+            using var stream = options.SynthKernel?.CreateStream(renderer) ?? new ClassicNoteStream(renderer, 1);
             // 与实时完全相同的分块序列：首块由宿主块长推出，随后稳态块长
             int firstChunk = Math.Max(2,
                 (int)Math.Ceiling((double)options.HostBlock / cfg.HopSize) + 1);
-            long atSample = (long)(atMs * cfg.SampleRate / 1000.0);
+            long atSample = (long)((options.AtMs ?? atMs) * cfg.SampleRate / 1000.0);
             // 释放：与实时提交路径完全相同的规则（note_off 之后线性淡出 sampleRate/12 个样本）
-            long releaseAt = releaseMs > 0 ? (long)(releaseMs * cfg.SampleRate / 1000.0) : -1;
+            long releaseAt = (!options.NoRelease && releaseMs > 0) ? (long)(releaseMs * cfg.SampleRate / 1000.0) : -1;
+            // K3 §12 裁K3 · P7：`--no-release` ⇒ 关掉淡出（R2 逐位桥口径；classic 默认不变）
             long releaseSamples = cfg.SampleRate / 12;
             bool firstPass = true;
             voiceIndex++;
@@ -305,9 +316,16 @@ public static class Program {
             peak = Math.Max(peak, Math.Abs(s));
             sum += (double)s * s;
         }
-        WavReader.WriteMono16((options.RenderRate > 0 ? outPath : outPath), mix, cfg.SampleRate);
+        if (options.Format == "float") {
+            WavReader.WriteMonoFloat(options.RenderRange!, mix, cfg.SampleRate);
+        } else {
+            WavReader.WriteMono16(options.RenderRange!, mix, cfg.SampleRate);
+        }
         double seconds = lengthMs / 1000.0;
         Console.WriteLine("== M1-5 离线渲染（renderRange）==");
+        Console.WriteLine($"  合成核          {(options.SynthKernel?.Enabled == true ? "new（谐波+活气+连音）" : "classic")}" +
+                          $"｜格式={options.Format}｜release={(options.NoRelease ? "关" : "开")}｜gain={options.NoteGain:F3}" +
+                          $"｜at={(options.AtMs?.ToString("F0") ?? "（按 --note）")}");
         Console.WriteLine($"  音源/采样率     {vb.Name} / {cfg.SampleRate} Hz");
         Console.WriteLine($"  区间            {lengthMs:F0} ms（{totalFrames} 帧），{notes.Count} 个音符");
         Console.WriteLine($"  渲染耗时        {watch.Elapsed.TotalMilliseconds:F0} ms ⇒ **{seconds / watch.Elapsed.TotalSeconds:F1}x 实时**");
@@ -315,6 +333,112 @@ public static class Program {
         Console.WriteLine($"  输出            {outPath}");
         return 0;
     }
+
+    /// <summary>
+    /// **K3 §12 裁K3 · P5**：引擎**离线**连音渲染（`--render-range <out> --legato "67,62,60"`）。
+    /// 复用 <c>Transition</c> 全链（BuildChain：oto 三字段 + 特征域 morph），核渲染口径与
+    /// SynthSpike 的 <c>Harness.RenderChain(whole:true)</c> **逐行同构**（整链一次 Push + 拉满）
+    /// ⇒ R5「引擎版 legato == SynthSpike 版逐位」的前提由构造保证。
+    /// 仅 new 态支持（classic 没有 Transition）；classic 下退回错误而非静默降级（宁停勿猜）。
+    /// </summary>
+    static int RunRenderRangeLegato(Options options) {
+        var state = options.SynthKernel;
+        if (state == null || !state.Enabled) {
+            Console.Error.WriteLine("[render-range][legato] **离线连音只支持 new 态**（OULIVE_SYNTHK=new）；" +
+                                    "当前是 classic ⇒ 失效安全：不猜，直接退出（可用 classic 的单音符 --note 路径）");
+            return 3;
+        }
+        if (options.ModDepthOverride.HasValue) state.ModDepth = options.ModDepthOverride.Value;
+        string voicebankDir = options.Voicebank ?? DefaultVoicebank();
+        if (voicebankDir == null) {
+            Console.Error.WriteLine("[render-range][legato] 找不到音源，请显式传 --voicebank <dir>");
+            return 1;
+        }
+        var vb = Voicebank.Load(voicebankDir);
+        var cfg = RenderConfig.ForSampleRate(options.SampleRate);
+        var cache = new AnalysisCache {
+            DiskCacheDirectory = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "OpenUtauLive", "analysis"),
+        };
+        var tones = options.Legato!.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Select(s => int.Parse(s, System.Globalization.CultureInfo.InvariantCulture)).ToArray();
+        var lyrics = options.Lyrics.Where(l => !string.IsNullOrWhiteSpace(l)).ToArray();
+        if (lyrics.Length == 0) lyrics = ["a"];
+        Console.Error.WriteLine($"[render-range][legato] {tones.Length} 音符，每音 {options.LegatoMs:F0} ms；" +
+                                $"歌词轮换表=[{string.Join(" / ", lyrics)}]；合成核=new(mod depth={state.ModDepth:F2})");
+
+        var notes = new List<Transition.NoteChain>();
+        for (int i = 0; i < tones.Length; i++) {
+            string lyric = lyrics[i % lyrics.Length];
+            var entry = vb.Lookup(lyric, tones[i]) ?? vb.Lookup("a", tones[i]);
+            if (entry == null) {
+                Console.Error.WriteLine($"[render-range][legato] 找不到 tone={tones[i]} 的样本，退出");
+                return 1;
+            }
+            var analyzed = cache.Get(vb.WavPathOf(entry), cfg);
+            double end = entry.CutoffMs > 0 ? -entry.CutoffMs : -entry.CutoffMs + entry.OffsetMs;
+            var spec = new NoteSpec {
+                Tone = tones[i], LengthMs = options.LegatoMs, OffsetMs = entry.OffsetMs, EndMs = end,
+                ConsonantMs = entry.ConsonantMs, PreutteranceMs = entry.PreutteranceMs,
+                Gain = options.NoteGain, PrerollFrames = PrerollFramesFromEnv(),
+                OneShot = Environment.GetEnvironmentVariable("OULIVE_SUSTAIN") == "oneshot",
+                UseLoop = Environment.GetEnvironmentVariable("OULIVE_SUSTAIN") == "loop",
+                LoopQualityMaxRatio = LoopMaxRatioFromEnv(),
+                LoopFadeFrames = Math.Max(0, EnvMs("OULIVE_LOOP_FADE_MS", 120)) / 10,
+            };
+            var r = new NoteRenderer(analyzed, cfg, spec);
+            notes.Add(new Transition.NoteChain {
+                Tone = tones[i], NominalF0 = MusicMath.ToneToFreq(tones[i]),
+                Frames = r.BuildAllFrames(),                       // 原始帧（调制在链上逐帧施加，与 SynthSpike 同口径）
+                Oto = new OtoTransFields(entry.OverlapMs, entry.ConsonantMs, entry.CutoffMs),
+                Alias = entry.Alias,
+            });
+            Console.Error.WriteLine($"[render-range][legato]   音符 {i}: tone={tones[i]} 别名「{entry.Alias}」" +
+                                    $" oto overlap={entry.OverlapMs:F0} consonant={entry.ConsonantMs:F0} cutoff={entry.CutoffMs:F0} ms" +
+                                    $" 帧数={notes[^1].Frames.Length}");
+        }
+        var trans = new Transition(new TransConfig { FrameMs = cfg.FrameMs, OverlapOverrideMs = 0, GlideCents = 0, ConsStretch = 1 });
+        var chain = trans.BuildChain(notes, out var info);
+        SustainModulator? mod = null;
+        if (state.ModDepth > 0) {
+            mod = new SustainModulator(ModConfig.Preset().WithCli(state.ModDepth, 3.0, 0.5), state.ModSeed) { SustainStartFrame = 0 };
+            mod.EnsureCapacity(chain.Length + 4);
+        }
+        int hop = cfg.HopSize;
+        var result = new float[(long)chain.Length * hop];
+        var kernel = new HarmonicKernel(cfg.SampleRate, cfg.HopSize, cfg.SpSize, state.Seed, chain.Length + 4,
+            state.SpScale, state.AmpSqrt) { Gain = options.NoteGain };
+        double frameSec = (double)hop / cfg.SampleRate;
+        var buf = new PFrame[chain.Length];
+        for (int i = 0; i < chain.Length; i++) {
+            buf[i] = mod != null ? mod.Modulate(chain[i], i, i * frameSec) : chain[i];
+        }
+        kernel.Push(buf);
+        int total = 0;
+        while (total < result.Length) {
+            int got = kernel.Render(result.AsSpan(total));
+            if (got == 0) break;
+            total += got;
+        }
+        kernel.Dispose();
+
+        string outPath = options.RenderRange!;
+        if (options.Format == "float") WavReader.WriteMonoFloat(outPath, result, cfg.SampleRate);
+        else WavReader.WriteMono16(outPath, result, cfg.SampleRate);
+        Console.WriteLine("== K3 离线连音（renderRange --legato，new 核）==");
+        Console.WriteLine($"  音符序列        {string.Join(",", tones)}（每音 {options.LegatoMs:F0} ms）");
+        Console.WriteLine($"  合成链          {info.TotalFrames} 帧（{info.TotalFrames * cfg.FrameMs:F0} ms），morph 窗 {info.MorphWindows.Count} 个");
+        Console.WriteLine($"  调制            depth={state.ModDepth:F2}（0=off），seed=0x{state.ModSeed:X}，SustainStartFrame=0");
+        Console.WriteLine($"  格式/增益       {options.Format} / {options.NoteGain:F3}");
+        Console.WriteLine($"  输出            {outPath}（{result.Length} 样本，sha256={Sha256Hex(result)}）");
+        return 0;
+    }
+
+    /// <summary>样本字节 sha256（与仪器侧 <c>AudioIo.Sha256</c> 同口径：对 float 原始字节，不含 WAV 头）。</summary>
+    internal static string Sha256Hex(ReadOnlySpan<float> samples) =>
+        Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
+            System.Runtime.InteropServices.MemoryMarshal.AsBytes(samples))).ToLowerInvariant();
 
     /// <summary>
     /// M1-7 故障注入调度：`--simulate-crash N` 在 N 毫秒后硬杀进程，
@@ -358,7 +482,7 @@ public static class Program {
                                     "请用 --voicebank <dir> 或设置环境变量 OULIVE_VOICEBANK");
         }
         using var host = new EngineHost(options.Instance, options.SampleRate, voicebankDir,
-            options.HostBlock, options.ChunkFrames, options.AttachShm);
+            options.HostBlock, options.ChunkFrames, options.AttachShm, options.SynthKernel);
         host.Start();
         // **V99：歌词表优先从"文件"读** ✓✓ —— 优先级 **文件 > 环境变量** ✓
         //
@@ -436,7 +560,7 @@ public static class Program {
             return 1;
         }
 
-        using var host = new EngineHost(options.Instance, options.SampleRate, voicebankDir, options.HostBlock, options.ChunkFrames, options.AttachShm);
+        using var host = new EngineHost(options.Instance, options.SampleRate, voicebankDir, options.HostBlock, options.ChunkFrames, options.AttachShm, options.SynthKernel);
         host.Start();
         var readyWatch = Stopwatch.StartNew();
         while (!host.Ready && readyWatch.Elapsed < TimeSpan.FromSeconds(30)) Thread.Sleep(20);
@@ -498,8 +622,9 @@ public static class Program {
                 Voicebank = voicebankDir,
                 HostBlock = block,
                 ChunkFrames = options.ChunkFrames,
+                SynthKernel = options.SynthKernel,
             };
-            using var host = new EngineHost(probe.Instance, probe.SampleRate, voicebankDir, options.HostBlock, options.ChunkFrames, options.AttachShm);
+            using var host = new EngineHost(probe.Instance, probe.SampleRate, voicebankDir, options.HostBlock, options.ChunkFrames, options.AttachShm, probe.SynthKernel);
             host.Start();
             var ready = Stopwatch.StartNew();
             while (!host.Ready && ready.Elapsed < TimeSpan.FromSeconds(30)) Thread.Sleep(20);
@@ -768,6 +893,22 @@ public static class Program {
         /// <summary>M1-7 故障注入：启动 N 毫秒后暂停提交 M 毫秒（模拟卡死）。</summary>
         public int StallAfterMs = -1;
         public int StallDurationMs;
+        /// <summary>K3 §12 裁K3：合成核开关状态（`Main` 在 `Parse` **之前**读环境变量后填入）。</summary>
+        public SynthKernelState? SynthKernel;
+        /// <summary>P7：离线产物格式——`wav16`（默认，保持现状）或 `float`（32-bit float 单声道）。</summary>
+        public string Format = "wav16";
+        /// <summary>P7：关闭 release 淡出（R2 逐位桥口径要求"无 release"）。</summary>
+        public bool NoRelease;
+        /// <summary>P7：音符起点覆盖（R2 逐位桥口径要求"同起点"= `--at 0`）。</summary>
+        public double? AtMs;
+        /// <summary>P7：单音符输出增益（默认 0.7 = 现状；R2 桥用 `--gain 1` 对齐 SynthSpike 的 CLI 增益）。</summary>
+        public double NoteGain = 0.7;
+        /// <summary>P5/R5/R9：离线连音音高序列（`--legato "67,62,60"`；仅 new 态）。</summary>
+        public string? Legato;
+        /// <summary>离线连音的每音长度（ms）。</summary>
+        public double LegatoMs = 800;
+        /// <summary>离线连音的调制深度覆盖（默认走 OULIVE_MOD_DEPTH）。</summary>
+        public double? ModDepthOverride;
 
         public static Options Parse(string[] args) {
             var o = new Options();
@@ -846,6 +987,13 @@ public static class Program {
                         o.StallAfterMs = int.Parse(Next(args, ref i));
                         o.StallDurationMs = int.Parse(Next(args, ref i));
                         break;
+                    case "--format": o.Format = Next(args, ref i).Trim().ToLowerInvariant(); break;
+                    case "--no-release": o.NoRelease = true; break;
+                    case "--at": o.AtMs = double.Parse(Next(args, ref i)); break;
+                    case "--gain": o.NoteGain = double.Parse(Next(args, ref i)); break;
+                    case "--legato": o.Legato = Next(args, ref i); break;
+                    case "--legato-ms": o.LegatoMs = double.Parse(Next(args, ref i)); break;
+                    case "--mod-depth": o.ModDepthOverride = double.Parse(Next(args, ref i)); break;
                     case "--help" or "-h": o.Help = true; break;
                     default: throw new ArgumentException($"未知参数：{args[i]}（用 --help 查看用法）");
                 }

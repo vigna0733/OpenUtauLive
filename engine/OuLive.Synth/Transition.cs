@@ -1,4 +1,4 @@
-namespace OuLive.SynthSpike;
+namespace OuLive.Synth;
 
 /// <summary>
 /// oto 三字段（**K2 首次启用**）——UTAU 语义（`docs/09`：`offset, consonant(固定範囲), cutoff, preutterance, overlap`）：

@@ -1,4 +1,4 @@
-namespace OuLive.SynthSpike;
+namespace OuLive.Synth;
 
 /// <summary>
 /// 合成核接口 —— 与任务书 §3.2 逐字一致（K3 原样迁移）。

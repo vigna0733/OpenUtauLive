@@ -1,4 +1,4 @@
-namespace OuLive.SynthSpike;
+namespace OuLive.Synth;
 
 /// <summary>
 /// K1 调制预设 —— **任务书 `tasks/K1-延音活气.md` §12 裁4（③ 相对注入）+ §1 表（①②④）+ §3.1/§3.2 的数值契约**。

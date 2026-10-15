@@ -4,6 +4,7 @@ using System.Text;
 using System.Text.Json;
 using OuLive.Protocol;
 using OuLive.Render;
+using OuLive.Synth;
 
 namespace OuLive.Engine;
 
@@ -52,6 +53,8 @@ public sealed class EngineHost : IDisposable {
     readonly string _instanceId;
     readonly int _sampleRate;
     readonly string? _voicebankDir;
+    /// <summary>合成核开关（K3 §12 裁K3）：未启用时 = classic（零代码路径差异）。</summary>
+    readonly SynthKernelState _synthKernel;
     readonly int _hostBlockSamples;
     readonly int _steadyChunkFrames;
     readonly int _firstChunkFrames;
@@ -144,18 +147,35 @@ public sealed class EngineHost : IDisposable {
             get => Volatile.Read(ref _renderFinished);
             set => Volatile.Write(ref _renderFinished, value);
         }
-        public required StreamingNoteRenderer Stream;
+        public required INoteStream Stream;
         public required PositionRingBuffer Staging;
         public required Action<long, ReadOnlySpan<float>> Sink;
     }
 
+    /// <summary>
+    /// **暂存优先**的取数口（K3 §12 裁K3 · P2）：把 voice 的 <see cref="PositionRingBuffer"/>
+    /// 暴露给窗口驱动。回跳时若暂存里已有该区段（M0-12 主路径），就**不发生重放**。
+    /// 只读、不改变任何 classic 行为（classic 下驱动根本不存在）。
+    /// </summary>
+    sealed class RingStaging : IWindowStaging {
+        readonly PositionRingBuffer _ring;
+        public RingStaging(PositionRingBuffer ring) => _ring = ring;
+        public int TryRead(long samplePos, Span<float> dst) {
+            if (dst.Length > _ring.Capacity) return 0;
+            _ring.Read(samplePos, dst.Length, dst);
+            return dst.Length;
+        }
+    }
+
     public EngineHost(string instanceId, int sampleRate, string? voicebankDir,
-            int hostBlockSamples = 128, int chunkFrames = 3, string? attachName = null) {
+            int hostBlockSamples = 128, int chunkFrames = 3, string? attachName = null,
+            SynthKernelState? synthKernel = null) {
         ProtocolLayout.Assert();
         _instanceId = instanceId;
         _sampleRate = sampleRate;
         _voicebankDir = voicebankDir;
         _hostBlockSamples = Math.Max(1, hostBlockSamples);
+        _synthKernel = synthKernel ?? new SynthKernelState { Enabled = false };
         _steadyChunkFrames = Math.Max(CrossfadeFrames + 1, chunkFrames);
         // **V90：首块大小不再跟着宿主块长走** ✗→✓
         //
@@ -561,7 +581,7 @@ public sealed class EngineHost : IDisposable {
                 var renderer = new NoteRenderer(analyzed, _config, new NoteSpec {
                     Tone = 69, LengthMs = 400, OffsetMs = entry.OffsetMs, EndMs = end, Gain = 0.5,
                 });
-                using var stream = new StreamingNoteRenderer(renderer, CrossfadeFrames);
+                using var stream = _synthKernel.CreateStream(renderer);
                 int chunk = pass % 2 == 0 ? _firstChunkFrames : _steadyChunkFrames;
                 while (!stream.IsRendered) {
                     stream.RenderNext(chunk, (pos, span) => staging.Set(pos, span), null);
@@ -1472,7 +1492,9 @@ public sealed class EngineHost : IDisposable {
             LoopFadeFrames = _loopFadeFrames,      // V92：OULIVE_LOOP_FADE_MS（默认 3 帧 = 30 ms ✓）
         };
         var renderer = new NoteRenderer(analyzed, _config, spec);
-        var stream = new StreamingNoteRenderer(renderer, CrossfadeFrames);
+        var staging = RentStaging();
+        var stream = _synthKernel.CreateStream(renderer);
+        _synthKernel.AttachStaging(renderer, new RingStaging(staging));
         // 落点只受**提交前沿**限制：更早的位置已经发给插件，改不了。
         long startSample = Math.Max(ev.SampleTime, _commitFrontier);
         Console.Error.WriteLine($"[trace] {Environment.TickCount64} CreateVoice tone={ev.A} " +
@@ -1484,7 +1506,7 @@ public sealed class EngineHost : IDisposable {
             StopSample = startSample + (long)renderer.Frames * _config.HopSize,
             LastSample = startSample,
             Stream = stream,
-            Staging = RentStaging(),
+            Staging = staging,
             Sink = null!,
         };
         voice.Sink = (pos, span) => {

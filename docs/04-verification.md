@@ -3075,3 +3075,74 @@ dotnet run --project tools\OuLive.SynthSpike -c Release --no-build -- --voiceban
 > **V105 附注（K2 补证轮，2026-10-15）**：补证轮在 `artifacts/k2-compare.md` / `k2real-compare.md` 追加 **契约偏差表 v17（D65：`--k2-report` 首跑误用默认 `--art-prefix k0` 覆盖 `artifacts/k0-compare.md` 的处置登记；D66：K2 命令 `--art-prefix` 改「显式要求」）** 与 **§19「ReportK2 重建验证」**（副本同源同构建重跑：`ReportK2.cs` 源哈希与编译产物哈希一致；同前缀重跑与交付件**只差时间戳/指纹**）。**V105 正文的实测数字未改动**（本轮不动核/Modulator/门值/素材）。
 
 
+
+## V106 · K3 阶段一/二：合成核**晋升分层**（`engine/OuLive.Synth`）+ 尖峰先行 `KernelWindowDriver`
+
+**依据**：`tasks/K3-流式集成.md` **§12 发布方裁K3**（P1=(b)、P2=(a)语义+(d)实施顺序；本裁优先于 §1–§8 被修订条款）。
+
+**阶段一（P1(b) 分层 + 晋升 + SynthSpike 零变化）**
+- 新建 `engine/OuLive.Synth/`（`git mv` 语义：移动+删除旧份，**禁止复制两份**）：
+  `Contracts.cs`（`ISynthKernel`/`PFrame`）、`Dsp.cs`（`Fft`/`SplitMix64`→public/`Hash`/`OlaSegment`）、`MinPhaseFilter.cs`、`SynthKernel.cs`、`HarmonicKernel.cs`、`PulseKernel.cs`、`Modulator.cs`、`Transition.cs`；
+  原 `Dsp.cs` 的 `AudioIo` 部分**留在仪器侧**（`tools/OuLive.SynthSpike/AudioIo.cs`，I/O 不属合成核）。
+  `SynthSpike → OuLive.Synth` 项目引用；`OuLive.Render → OuLive.Synth`（**无环**：Synth 零依赖）。
+- **核构造改基元**：`SynthKernel(int sampleRate, int hopSize, int spSize, ulong seed, …)`（构造时显式解构投影）；
+  `VoicedF0Floor` 下沉为 `SynthConstants.VoicedF0Floor = 40.0`，`NoteSpec.VoicedF0Floor` **保留同值**；
+  `RenderConfig` **不移动**、`Render` 公开 API 不动；核内无 `MusicMath`/`Render` 调用（未触发「停下待裁」）。
+- **零变化证明（K0–K2 全仪器重跑，最终构建 vs HEAD）**：32 条仪器命令；ASCII 投影归一化对照 ⇒
+  **16 SAME**（断言类全 exit=0：`--assert-equal` 44.1k/48k、`--assert-reset`、legato 断言）+
+  15「仅临时路径不同」+ 3「仅墙钟/快照不同」；**12/12 样本字节 sha 全等**
+  （harmonic off `b2159cc8…`、on d0.6 `1de29ce4…`、on d4 `17e20a08…`、pulse `aa95c843…`、classic `cd171a53…`、
+  legato off/on4/glide/ov40/cs2 `efba11f4…`/`6384a9bf…`/`7bb517a9…`/`c757a1a9…`/`adbc5e98…`）；
+  `--k1c-continuity` 帧界 |Δ| p95 / 随机 = 0.04136/0.04074（比 **1.0151 ≤ 1.2**）；`--k1-ladder` 全档矩阵逐行一致。
+
+**阶段二（P2(d) 尖峰先行：`KernelWindowDriver`）**
+- 语义：**per-instance 单调游标**；`startFrame < Cursor ⇒ Reset() + 从帧 0 重放`；**暂存优先**（`IWindowStaging`：回跳前先查「已渲染未提交暂存」，能整窗供数就不重放）。三项自证全绿后 `git mv` 晋升进 `OuLive.Synth`。
+- 自证 `--k3-driver-selftest`（`artifacts/k3-phase2-driver.md`）：
+  ① 单调分窗（chunk=3 帧）== 整段 逐位 `b2159cc8…`；
+  ①b 真回跳（游标 150 帧→请求 `[37,40)`）== 整段同位置切片 `7f375629…`；
+  ② 50× 片段重放：去重 **1** 个 sha、全部等于整段切片、ReplayCount Δ=50；
+  ②b 暂存优先：ReplayCount Δ=0 / StagingServeCount Δ=50 且结果全等；
+  ③ 20 s 长音（2000 帧）：整段/单调分窗/**真回跳** = 1219.7 / 1737.9 / **1774.2** ms（×0.061/0.087/0.089 实时），三路 sha 一致。
+- **工程发现（D73）**：帧供给方允许返回**共享可变实例** ⇒ 驱动必须**逐帧 Push**（Push 立即拷 Sp）；「块填数组再 Push」只会拷到最后一帧。此坑在尖峰自证中被抓住，未进引擎首发（V85 军令）。
+
+**命令**
+```powershell
+dotnet build OpenUtauLive.slnx -c Release
+dotnet run --project tools\OuLive.SynthSpike -c Release --no-build -- --voicebank "testdata\synth-voicebank" --lyric "a" --synth harmonic --whole --k3-driver-selftest --out artifacts\k3-phase2-driver.md
+dotnet run --project tools\OuLive.SynthSpike -c Release --no-build -- --voicebank "testdata\synth-voicebank" --lyric "a" --synth harmonic --assert-equal
+dotnet run --project tools\OuLive.SynthSpike -c Release --no-build -- --voicebank "testdata\synth-voicebank" --lyric "a" --legato "67,62,60" --k2-ms 800 --assert-equal
+dotnet run --project tools\OuLive.SynthSpike -c Release --no-build -- --voicebank "testdata\synth-voicebank" --lyric "a" --k1c-continuity
+dotnet run --project tools\OuLive.SynthSpike -c Release --no-build -- --voicebank "testdata\synth-voicebank" --lyric "a" --k1-ladder --sustain-mod on
+```
+
+**报告**：`artifacts/k3-compare.md` §2/§3；**偏差表 v18（D68/D69/D70）**。
+
+---
+
+## V107 · K3 阶段三：new 核进真引擎（`OULIVE_SYNTHK`）+ R1–R10
+
+**接线**
+- **P3 新封装**：新接口 `INoteStream` + 新类 `NewNoteStream`（流式直通，**无相位对齐/交叉淡化**）+ classic 适配器 `ClassicNoteStream`；
+  `StreamingNoteRenderer.cs` **零 diff**（保留为 WORLD 专用）。
+- **P6 入口守卫一行**：`NoteRenderer.RenderChunkInto` 顶部 `if (_synthKern != null) { RenderChunkIntoNew(...); return; }`；classic 方法体**逐行未动**（其余为新增成员）。
+- **P4 口径**：`frameIndex` = 音符输出帧绝对序号、`tSec = frameIndex·hop/fs`、`SustainStartFrame = SustainStartOutFrame`；调制 seed 0x4B31 / jitter 3 音分 / level 0.5 dB（与 SynthSpike CLI 默认同值）。
+- **P7 离线 float 单音导出**：`--render-range … --format float --no-release --at 0 --gain 1`；`WavReader.WriteMonoFloat`（与仪器侧同格式）。
+- **P5 离线连音**：`--render-range … --legato "67,62,60" --legato-ms 800`（复用 `Transition.BuildChain` 全链）；**实时连音延后 K3b**。
+- **开关（失效安全）**：`OULIVE_SYNTHK`（`classic`|`new`；未知值**回 classic**）在 `Options.Parse` **之前**拦截并打印醒目配方日志；`OULIVE_MOD_DEPTH` 默认 **4**、**0=off 不挂**；**未设 ⇒ 零代码路径差异**。
+
+**R1–R10（`artifacts/k3-compare.md` §4 逐项数字+命令）**
+- **R1 classic 零变化 ✅**：HEAD 工作树 vs 本轮，引擎离线 classic **逐位相同** `ecd3baeed3a0cc4dfa92a586650cc5ed8e9f8e4458b22133bb6e64fc59f5301b`；`--selftest` 取值集同、欠载 0。
+- **R2 new 逐位桥 ✅**：引擎离线 new == SynthSpike 整段 —— mod off `b2159cc8…`、mod on d4 `17e20a08…`（两端显式 `--mod-depth 4`）。
+- **R3 实时健康 ✅**：new 态 `--selftest --realtime --block 512/1024/4096` 全 **0 欠载**；稳态首 chunk ≈ 2.6 ms/3 帧。
+- **R4 ✅（部分口径）**：new 态 `--live-bend 1200`（tone 55）与直接渲染 tone 67 **逐位相同**（且 == SynthSpike tone 67）；modulator 逐位（R2）。**CC/params 在 new 态无通道（发布方裁定 2026-10-16）**：属 **WORLD 专属参数缺位**；四参数→新核映射属**新功能**，归 **K3b/K4a 立项**（需设计四参数→Modulator 通道映射 + 量测）；**K3 关闭不受阻**；new 态 UI 旋钮需标注「仅 classic 态生效」（终审提醒 #2）。
+- **R5 连音 ✅**：引擎离线 legato（off/on d4）与 SynthSpike **逐位相同**（`5c62fc07…`/`ef95fffb…`，228 帧、2 个 morph 窗）。
+- **R6 失效安全矩阵 ✅**：new 态 `--simulate-stall 400 300` 探针 exit=0/峰值 0.1355/欠载 0；`--simulate-crash 600` 引擎如期被杀、**重启后探针 exit=0 且新核恢复**。**原始日志（补存轮 2026-10-16）**：`artifacts/k3-reg-r6-stall.txt`（基线 + stall）、`artifacts/k3-reg-r6-crash.txt`（crash + 重启）；重跑与本行逐项一致（仅 RMS 小数抖动）。
+- **R7 全历史回归 ✅（classic）**：build / verify-abi(25 项) / `--selftest` / cross-lang-check / 全块长 0 欠载 / V87 落盘缓存 / V92 循环 / V85 助推 / classic 逐位。**如实登记**：`--sweep` 对本机块长 ≥256 欠载（HEAD 亦同）且把 `options.HostBlock` 当 `probe.HostBlock` 传给 `EngineHost`（**既有缺陷，本轮未改**，偏差表 D75）。
+- **R8 ✅**：锚=可复现命令（K2 §18.1）；生成器**拒绝覆盖已存在产物**（`OULIVE_OVERWRITE=1` 才放行，K2 §18.4）；K1c §16 Jensen 影响面在 K3 的落点 = R2/R5 逐位桥（同源晋升 ⇒ 间隙两侧同值）；无 D54 闭式复用。
+- **R9 ✅**：`artifacts/k3ab-audio.md`（引擎离线 float；classic vs new 同命令成对）。
+- **R10 回归四连 ✅**：build / verify-abi / engine --selftest / cross-lang-check 全绿（`artifacts/k3-reg-*.txt`）。
+
+**关键教训**：`OULIVE_SYNTHK=new` 之下，帧供给（`NoteRenderer.FrameAt`）**复用缓冲** ⇒ 窗口驱动必须逐帧 Push（D73）；**逐窗口 chunking == 整段**由构造保证 ⇒ R2 桥在任意块长下逐位成立。
+
+**命令**：见 `artifacts/k3-compare.md` §4.2/§4.5/§4.6/§4.9。
+**偏差表 v18（D68–D75，只加不改）** 见 `artifacts/k3-compare.md` §6。

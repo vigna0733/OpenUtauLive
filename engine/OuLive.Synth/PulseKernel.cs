@@ -1,6 +1,4 @@
-using OuLive.Render;
-
-namespace OuLive.SynthSpike;
+namespace OuLive.Synth;
 
 /// <summary>
 /// 核 A（对照）：最小相位脉冲声码器。任务书 §4.1：
@@ -21,8 +19,9 @@ public sealed class PulseKernel : SynthKernel {
 
     double _nextPulse;
 
-    public PulseKernel(RenderConfig cfg, ulong seed, int capacityFrames, double spScale = 1.0, bool ampSqrt = false)
-            : base(cfg, seed, capacityFrames, spScale) {
+    public PulseKernel(int sampleRate, int hopSize, int spSize, ulong seed, int capacityFrames,
+            double spScale = 1.0, bool ampSqrt = false)
+            : base(sampleRate, hopSize, spSize, seed, capacityFrames, spScale) {
         _ampSqrt = ampSqrt;
         _fadeSamples = (int)(Fs * 0.030);       // 30 ms 渐入（仅整段起点）
     }

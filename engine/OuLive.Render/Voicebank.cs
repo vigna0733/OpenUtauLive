@@ -386,4 +386,31 @@ public static class WavReader {
             bw.Write((short)Math.Clamp(s * 32767.0, -32768, 32767));
         }
     }
+
+    /// <summary>
+    /// **K3 §12 裁K3 · P7**：写 32 bit float 单声道 WAV（与仪器侧
+    /// <c>OuLive.SynthSpike.AudioIo.WriteMonoFloat</c> **逐字节同格式**：44 字节头 + IEEE float 采样）
+    /// ⇒ 两侧的"样本字节 sha256"（跳过 44 字节头）可直接比较。只增，不改 <see cref="WriteMono16"/>。
+    /// </summary>
+    public static void WriteMonoFloat(string path, ReadOnlySpan<float> samples, int sampleRate) {
+        string? dir = Path.GetDirectoryName(Path.GetFullPath(path));
+        if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+        using var fs = File.Create(path);
+        using var bw = new BinaryWriter(fs);
+        int dataBytes = samples.Length * 4;
+        bw.Write("RIFF".ToCharArray());
+        bw.Write(36 + dataBytes);
+        bw.Write("WAVE".ToCharArray());
+        bw.Write("fmt ".ToCharArray());
+        bw.Write(16);
+        bw.Write((short)3);            // IEEE float
+        bw.Write((short)1);            // 单声道
+        bw.Write(sampleRate);
+        bw.Write(sampleRate * 4);
+        bw.Write((short)4);
+        bw.Write((short)32);
+        bw.Write("data".ToCharArray());
+        bw.Write(dataBytes);
+        foreach (float s in samples) bw.Write(s);
+    }
 }

@@ -10,4 +10,9 @@
     <Optimize>true</Optimize>
   </PropertyGroup>
 
+  <ItemGroup>
+    <!-- K3 §12 裁K3 · P1(b)：合成核晋升到 OuLive.Synth；Render 只在本项目里 **引用**（无环：Synth 不依赖 Render）。 -->
+    <ProjectReference Include="..\OuLive.Synth\OuLive.Synth.csproj" />
+  </ItemGroup>
+
 </Project>

@@ -14,6 +14,9 @@
   <ItemGroup>
     <!-- 只读复用：区间选择/延音帧语义（NoteRenderer）、特征获取与分析基准（AnalysisCache/Worldline）。 -->
     <ProjectReference Include="..\..\engine\OuLive.Render\OuLive.Render.csproj" />
+    <!-- K3 §12 裁K3 · P1(b)：合成核/调制器/过渡已**晋升**到 OuLive.Synth（本仪器改为项目引用，
+         不再自带一份实现 ⇒ 禁止复制两份）。 -->
+    <ProjectReference Include="..\..\engine\OuLive.Synth\OuLive.Synth.csproj" />
   </ItemGroup>
 
 </Project>

@@ -1,5 +1,6 @@
 using System.Text;
 using OuLive.Render;
+using OuLive.Synth;
 
 namespace OuLive.SynthSpike;
 
@@ -526,7 +527,7 @@ internal static class Report {
         W("‖目标包络 − 滤波器实际响应‖（dB，能量加权；实际响应 = 截断+尾部窗化后 1024 tap FIR 的 |FFT|）：");
         W();
         W("```");
-        using (var pk = new PulseKernel(cfg, ctx.Opt.Seed, 8, w.SpScale, ctx.Opt.AmpConvention == "sqrt")) {
+        using (var pk = new PulseKernel(cfg.SampleRate, cfg.HopSize, cfg.SpSize, ctx.Opt.Seed, 8, w.SpScale, ctx.Opt.AmpConvention == "sqrt")) {
             foreach (int frame in new[] { 0, w.SustainStartOut, w.Frames - 1 }) {
                 var row = new ReadOnlySpan<float>(w.Sp, frame * w.SpSize, w.SpSize);
                 var fit = pk.EnvelopeFitCheck(row);
@@ -917,7 +918,7 @@ internal static class Report {
     static (bool Ok, int Pairs, int Pulses) PulseOverlapSelfCheck(Context ctx, SourceWindow w) {
         var cfg = ctx.CfgFor(PrimaryRate);
         double f0 = TestF0(ctx, w);
-        using var pk = new PulseKernel(cfg, ctx.Opt.Seed, 8, w.SpScale, true);
+        using var pk = new PulseKernel(cfg.SampleRate, cfg.HopSize, cfg.SpSize, ctx.Opt.Seed, 8, w.SpScale, true);
         int frames = 24;
         var perFrame = new List<int[]>();
         for (int i = 0; i < frames; i++) perFrame.Add(pk.DebugPulsePositions(f0, (long)i * w.Hop));
@@ -942,7 +943,7 @@ internal static class Report {
         double f0 = TestF0(ctx, w);
         const int lead = 25, seg = 25;
         var pf = ConstFrames(w, f0, 0.1, lead, seg, seg);
-        using var k = new HarmonicKernel(cfg, ctx.Opt.Seed, pf.Length + 4, w.SpScale, true);
+        using var k = new HarmonicKernel(cfg.SampleRate, cfg.HopSize, cfg.SpSize, ctx.Opt.Seed, pf.Length + 4, w.SpScale, true);
         var y = Harness.RenderFrames(k, pf, pf.Length * hop);
         double steady = Harness.MaxJump(y, 10 * hop, (lead - 3) * hop);
         double j1 = Harness.MaxJump(y, (lead - 2) * hop, (lead + 3) * hop);
@@ -956,7 +957,7 @@ internal static class Report {
         var cfg = ctx.CfgFor(PrimaryRate);
         int hop = w.Hop;
         float[] Render(bool noise) {
-            var k = new HarmonicKernel(cfg, ctx.Opt.Seed, w.Frames + 4, w.SpScale, true);
+            var k = new HarmonicKernel(cfg.SampleRate, cfg.HopSize, cfg.SpSize, ctx.Opt.Seed, w.Frames + 4, w.SpScale, true);
             k.NoiseEnabled = noise;
             var y = Harness.RenderKernel(k, w, PrimaryRate, whole: true, chunkFrames: w.Frames).Samples;
             k.Dispose();
@@ -1007,7 +1008,7 @@ internal static class Report {
         foreach (double ap in new[] { 0.0, 0.2, 0.5 }) {
             var pf = ConstFrames(w, f0, ap, 40, 0, 0);
             float[] Render(bool noise) {
-                var k = new HarmonicKernel(cfg, ctx.Opt.Seed, pf.Length + 4, w.SpScale, true);
+                var k = new HarmonicKernel(cfg.SampleRate, cfg.HopSize, cfg.SpSize, ctx.Opt.Seed, pf.Length + 4, w.SpScale, true);
                 k.NoiseEnabled = noise;
                 var y = Harness.RenderFrames(k, pf, pf.Length * hop);
                 k.Dispose();

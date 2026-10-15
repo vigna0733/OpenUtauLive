@@ -1,6 +1,4 @@
-using OuLive.Render;
-
-namespace OuLive.SynthSpike;
+namespace OuLive.Synth;
 
 /// <summary>
 /// 核 B（主推）：谐波正弦 + 噪声流式核。任务书 §4.2 逐条：
@@ -39,8 +37,9 @@ public sealed class HarmonicKernel : SynthKernel {
     readonly bool _ampSqrt;
     protected override bool AmpSqrt => _ampSqrt;
 
-    public HarmonicKernel(RenderConfig cfg, ulong seed, int capacityFrames, double spScale = 1.0, bool ampSqrt = false)
-            : base(cfg, seed, capacityFrames, spScale) {
+    public HarmonicKernel(int sampleRate, int hopSize, int spSize, ulong seed, int capacityFrames,
+            double spScale = 1.0, bool ampSqrt = false)
+            : base(sampleRate, hopSize, spSize, seed, capacityFrames, spScale) {
         _ampSqrt = ampSqrt;
     }
 
@@ -61,7 +60,7 @@ public sealed class HarmonicKernel : SynthKernel {
     }
 
     protected override void SynthesizeFrame(int frameIndex, long pos, double f0, double ap) {
-        bool voiced = f0 > NoteSpec.VoicedF0Floor;
+        bool voiced = f0 > SynthConstants.VoicedF0Floor;
 
         // ---- R2：清↔浊 双向 2 帧幅值斜坡（0.5/帧；target=1/0）
         _env = Math.Clamp(voiced ? 1.0 : 0.0, _env - 0.5, _env + 0.5);
@@ -70,7 +69,7 @@ public sealed class HarmonicKernel : SynthKernel {
         // 浊音帧用本帧 f0；清音帧若还在斜坡内，用"最后一次浊音 f0"把已有谐波衰减下去
         // （R2：kMax=0 时**不得**直接整帧置零跳过斜坡）。
         double f0Eff = voiced ? f0 : _lastVoicedF0;
-        int kMax = (f0Eff > NoteSpec.VoicedF0Floor && _env > 0.0)
+        int kMax = (f0Eff > SynthConstants.VoicedF0Floor && _env > 0.0)
             ? Math.Min((int)(HarmonicMaxHz / f0Eff), MaxHarmonics) : 0;
 
         // ---- 同帧最小相位频响（初相来源 + 噪声路滤波器）

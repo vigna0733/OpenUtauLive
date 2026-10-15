@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using OuLive.Render;
+using OuLive.Synth;
 
 namespace OuLive.SynthSpike;
 
@@ -166,8 +167,8 @@ internal sealed class RenderStats {
 internal static class Harness {
     public static SynthKernel Create(string synth, RenderConfig cfg, ulong seed, int capacityFrames, double spScale, double gain, bool ampSqrt = false) {
         SynthKernel k = synth switch {
-            "pulse" => new PulseKernel(cfg, seed, capacityFrames, spScale, ampSqrt),
-            "harmonic" => new HarmonicKernel(cfg, seed, capacityFrames, spScale, ampSqrt),
+            "pulse" => new PulseKernel(cfg.SampleRate, cfg.HopSize, cfg.SpSize, seed, capacityFrames, spScale, ampSqrt),
+            "harmonic" => new HarmonicKernel(cfg.SampleRate, cfg.HopSize, cfg.SpSize, seed, capacityFrames, spScale, ampSqrt),
             _ => throw new ArgumentException($"未知核：{synth}"),
         };
         k.Gain = gain;

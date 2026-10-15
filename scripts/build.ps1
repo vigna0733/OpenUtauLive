@@ -10,6 +10,7 @@ $root = Split-Path -Parent $PSScriptRoot
 
 $projects = @(
     'shared\OuLive.Protocol\OuLive.Protocol.csproj',
+    'engine\OuLive.Synth\OuLive.Synth.csproj',
     'engine\OuLive.Render\OuLive.Render.csproj',
     'engine\OuLive.OpenUtau\OuLive.OpenUtau.csproj',
     'engine\OuLive.Engine\OuLive.Engine.csproj',

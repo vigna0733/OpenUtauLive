@@ -1,6 +1,7 @@
 using System.Security.Cryptography;
 using System.Text;
 using OuLive.Render;
+using OuLive.Synth;
 
 namespace OuLive.SynthSpike;
 
@@ -972,7 +973,7 @@ internal static class ReportK2 {
         int aw = cinfo.MorphWindows[0].Start, aw2 = cinfo.MorphWindows[0].End;
         int m0 = aw * cfg.HopSize, m1 = aw2 * cfg.HopSize;
         float[] Render(bool noise) {
-            var k = new HarmonicKernel(cfg, Program.Opt.Seed, chain.Length + 4, 1.0, true) { NoiseEnabled = noise };
+            var k = new HarmonicKernel(cfg.SampleRate, cfg.HopSize, cfg.SpSize, Program.Opt.Seed, chain.Length + 4, 1.0, true) { NoiseEnabled = noise };
             var st = Harness.RenderChain(k, chain, cfg.HopSize, cfg.SampleRate, true, chain.Length, null);
             k.Dispose();
             return st.Samples;

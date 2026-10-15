@@ -1,6 +1,4 @@
-using System.Security.Cryptography;
-
-namespace OuLive.SynthSpike;
+namespace OuLive.Synth;
 
 /// <summary>定长 radix-2 复数 FFT（净室实现；只服务本尖峰的 2048 点需求，无外部依赖）。</summary>
 internal sealed class Fft {
@@ -71,8 +69,11 @@ internal sealed class Fft {
 /// <summary>
 /// SplitMix64：确定性伪随机流。**按全局帧序号键控**（<see cref="Hash.Mix"/>），
 /// 于是"哪一帧"决定"哪串噪声" —— 与块边界、调用次数完全无关（任务书 §3.2/§3.3）。
+///
+/// **公开**（K3 §12 裁K3 · P1(b) 晋升）：晋升到 <c>OuLive.Synth</c> 后，仪器侧
+/// （<c>tools/OuLive.SynthSpike</c> 的 K1c 连续性自检）仍需构造它取同一串随机数 ⇒ 保持可访问。
 /// </summary>
-internal struct SplitMix64 {
+public struct SplitMix64 {
     ulong _s;
     public SplitMix64(ulong seed) => _s = seed;
     public ulong NextUInt64() {
@@ -192,32 +193,3 @@ internal sealed class OlaSegment {
     }
 }
 
-/// <summary>SHA-256 工具与 WAV 写出：默认输出 **32 bit float** 单声道（任务书要求"44.1k float"）。</summary>
-internal static class AudioIo {
-    /// <summary>SHA-256（对 float 样本的原始字节；与 wav 封装无关，便于判"逐位相等"）。</summary>
-    public static string Sha256(ReadOnlySpan<float> samples) =>
-        Convert.ToHexString(SHA256.HashData(System.Runtime.InteropServices.MemoryMarshal.AsBytes(samples))).ToLowerInvariant();
-
-    /// <summary>写 32 bit float 单声道 WAV（任务书要求"输出 44.1k float"）。</summary>
-    public static void WriteMonoFloat(string path, ReadOnlySpan<float> samples, int sampleRate) {
-        string? dir = Path.GetDirectoryName(Path.GetFullPath(path));
-        if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
-        using var fs = File.Create(path);
-        using var bw = new BinaryWriter(fs);
-        int dataBytes = samples.Length * 4;
-        bw.Write("RIFF".ToCharArray());
-        bw.Write(36 + dataBytes);
-        bw.Write("WAVE".ToCharArray());
-        bw.Write("fmt ".ToCharArray());
-        bw.Write(16);
-        bw.Write((short)3);            // IEEE float
-        bw.Write((short)1);            // 单声道
-        bw.Write(sampleRate);
-        bw.Write(sampleRate * 4);
-        bw.Write((short)4);
-        bw.Write((short)32);
-        bw.Write("data".ToCharArray());
-        bw.Write(dataBytes);
-        foreach (float s in samples) bw.Write(s);
-    }
-}

@@ -1,6 +1,4 @@
-using OuLive.Render;
-
-namespace OuLive.SynthSpike;
+namespace OuLive.Synth;
 
 /// <summary>
 /// 两核共用的流式骨架。所有"构造性质"都在这里一次性定死：
@@ -13,10 +11,12 @@ namespace OuLive.SynthSpike;
 ///    异常帧（f0/ap 非有限、频谱长度不对、浊音帧全零包络）**置静音 + 计数**，不抛异常。
 /// </summary>
 public abstract class SynthKernel : ISynthKernel {
-    protected readonly RenderConfig Cfg;
+    /// <summary>帧栅格的**基元投影**（K3 §12 裁K3 · P1(b)）：本类**不再持有 <c>RenderConfig</c>**
+    /// （那会把核钉死在对 <c>OuLive.Render</c> 的依赖上）。构造时把三个数**显式解构**进来，
+    /// 之后只读；数值与语义与原来读 <c>cfg.SampleRate/HopSize/SpSize</c> **逐位相同**。</summary>
+    protected readonly int Fs;
     protected readonly int Hop;
     protected readonly int SpSize;
-    protected readonly int Fs;
     /// <summary>全局谱标定常数（把 |H| 拉到 O(1)，不影响帧间动态；电平校准仍按 §3.3 走）。</summary>
     protected readonly double SpScale;
     protected readonly ulong Seed;
@@ -61,11 +61,11 @@ public abstract class SynthKernel : ISynthKernel {
     internal double[] MpRe => Mp.MpRe;
     internal double[] MpIm => Mp.MpIm;
 
-    protected SynthKernel(RenderConfig cfg, ulong seed, int capacityFrames, double spScale = 1.0, int accCapacity = 8192) {
-        Cfg = cfg;
-        Hop = cfg.HopSize;
-        SpSize = cfg.SpSize;
-        Fs = cfg.SampleRate;
+    protected SynthKernel(int sampleRate, int hopSize, int spSize, ulong seed, int capacityFrames,
+            double spScale = 1.0, int accCapacity = 8192) {
+        Fs = sampleRate;
+        Hop = hopSize;
+        SpSize = spSize;
         Seed = seed;
         SpScale = spScale;
         _spWork = new double[SpSize];
@@ -198,7 +198,7 @@ public abstract class SynthKernel : ISynthKernel {
         }
         if (nonFinite > 0) NonFiniteSpCount += nonFinite;
 
-        bool voiced = frame.F0 > NoteSpec.VoicedF0Floor;
+        bool voiced = frame.F0 > SynthConstants.VoicedF0Floor;
         bool degraded = _degraded[slot] || (voiced && allZero);
 
         if (!degraded) {

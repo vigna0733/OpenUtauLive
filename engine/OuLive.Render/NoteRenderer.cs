@@ -1,4 +1,5 @@
 using System.Buffers;
+using OuLive.Synth;
 
 namespace OuLive.Render;
 
@@ -741,6 +742,149 @@ public sealed class NoteRenderer {
         return curve[index];
     }
 
+    // ================================================================== K3 §12 裁K3 · P6：new 态入口（只增）
+    //
+    // 设计（P6 精确规则）：
+    //   · classic 私有方法（BuildWindow/RenderChunkInto 的世界线段）**逐行不动**；
+    //   · 唯一的 classic 改动 = `RenderChunkInto` 方法顶部**新增一行守卫**（见上）；
+    //   · 新态全部落在下面这些**新增成员**里，不引用、不改写任何 classic 语句。
+
+    ISynthKernel? _synthKern;
+    KernelWindowDriver? _driver;
+    SustainModulator? _mod;
+
+    // 单帧特征缓冲（n=1；核的 Push 会立即拷贝 Sp ⇒ 可安全复用）
+    double[] _nfF0 = [], _nfSpD = [], _nfApD = [], _nfG = [], _nfT = [], _nfBr = [], _nfV = [];
+    float[] _nfSpF = [];
+    readonly PFrame _nfFrame = new();
+
+    /// <summary>是否已挂载新合成核（= new 态）。</summary>
+    public bool HasSynthKernel => _synthKern != null;
+
+    /// <summary>
+    /// 挂载 new 态合成核（K3 §12 裁K3 · P1(b)/P4）：帧序号口径与 SynthSpike **逐条同源**——
+    /// <c>frameIndex</c> = 音符输出帧绝对序号；<c>tSec = frameIndex·hop/fs</c>；
+    /// <c>SustainStartFrame = SustainStartOutFrame</c>（调制器由调用方按此设置）。
+    /// </summary>
+    public void AttachSynthKernel(ISynthKernel kernel, SustainModulator? mod = null, int pushBlock = 64) {
+        _synthKern = kernel;
+        _mod = mod;
+        _driver = new KernelWindowDriver(kernel, FrameAt, Frames, _cfg.HopSize, Math.Max(1, pushBlock));
+    }
+
+    /// <summary>挂"已渲染未提交暂存"取数口（P2 暂存优先；null = 一律重放）。</summary>
+    public void SetSynthStaging(IWindowStaging? staging) {
+        if (_driver != null) _driver.Staging = staging;
+    }
+
+    /// <summary>真回跳（重放）次数，供诊断/失效安全矩阵。</summary>
+    public long SynthReplayCount => _driver?.ReplayCount ?? 0;
+
+    /// <summary>释放 new 态核（classic 路径下是空操作）。</summary>
+    public void DisposeSynthKernel() {
+        _synthKern?.Dispose();
+        _synthKern = null;
+        _driver = null;
+        _mod = null;
+    }
+
+    void EnsureFrameBuffers() {
+        int spSize = _cfg.SpSize;
+        if (_nfF0.Length == 1) return;
+        _nfF0 = new double[1];
+        _nfG = new double[1]; _nfT = new double[1]; _nfBr = new double[1]; _nfV = new double[1];
+        _nfSpD = new double[spSize]; _nfApD = new double[spSize]; _nfSpF = new float[spSize];
+    }
+
+    /// <summary>
+    /// 绝对输出帧 <paramref name="frameIndex"/> 的特征帧（PFrame）。
+    /// **特征来源与 classic 完全同一处**：<see cref="BuildWindow"/>（本类私有）——
+    /// 所以"引擎 new 态输出 == SynthSpike 同配置输出"的前提（同一份帧）由构造保证。
+    /// ap 的归约口径与 <c>SourceWindow</c> 逐字相同（能量加权均值 ap_f = Σ ap_b·sp_b / Σ sp_b）。
+    /// </summary>
+    PFrame FrameAt(int frameIndex) {
+        EnsureFrameBuffers();
+        int spSize = _cfg.SpSize;
+        int f = Math.Clamp(frameIndex, 0, Math.Max(0, Frames - 1));
+        BuildWindow(f, 1, _nfF0, _nfSpD, _nfApD, _nfG, _nfT, _nfBr, _nfV);
+        double apNum = 0, apDen = 0;
+        for (int b = 1; b < spSize; b++) {
+            double spv = _nfSpD[b];
+            if (!double.IsFinite(spv) || spv <= 0) continue;
+            double apv = _nfApD[b];
+            if (!double.IsFinite(apv) || apv < 0) apv = 0;
+            apNum += apv * spv;
+            apDen += spv;
+            _nfSpF[b] = (float)spv;
+        }
+        _nfSpF[0] = (float)_nfSpD[0];
+        _nfFrame.F0 = _nfF0[0];
+        _nfFrame.Ap = apDen > 0 ? Math.Clamp(apNum / apDen, 0.0, 0.99) : 0.0;
+        _nfFrame.FrameIndex = frameIndex;
+        _nfFrame.Sp = new ReadOnlyMemory<float>(_nfSpF);
+        if (_mod != null) {
+            return _mod.Modulate(_nfFrame, frameIndex, frameIndex * (_cfg.HopSize / (double)_cfg.SampleRate));
+        }
+        return _nfFrame;
+    }
+
+    /// <summary>
+    /// new 态渲染入口（P6 新增方法）：把 <c>[startFrame, startFrame + frameCount)</c> 交给
+    /// <see cref="KernelWindowDriver"/>（窗口驱动 + 单调游标 + 回跳重放）。
+    /// </summary>
+    public void RenderChunkIntoNew(int startFrame, int frameCount, Span<float> dst) {
+        if (_driver == null) throw new InvalidOperationException("未挂载新合成核（AttachSynthKernel）");
+        if (frameCount <= 0) return;
+        int expected = frameCount * _cfg.HopSize;
+        if (dst.Length < expected) throw new ArgumentException($"目标缓冲太小：需要 {expected}，实际 {dst.Length}");
+        int got = _driver.Render(startFrame, frameCount, dst);
+        if (got != expected) {
+            throw new InvalidOperationException($"新核输出不足：需要 {expected}，实际 {got}（startFrame={startFrame}, frames={Frames}）");
+        }
+    }
+
+    /// <summary>
+    /// **离线连音专用**（§12 裁K3 · P5：R5/R9 只走离线 `--render-range --legato`）：
+    /// 把本音符的**全部输出帧**建成 PFrame 链（帧序号 = 绝对输出帧；与 <see cref="FrameAt"/> 同源）。
+    /// 只增方法，classic 路径不调用。
+    /// </summary>
+    public PFrame[] BuildAllFrames(bool applyModulator = true) {
+        int spSize = _cfg.SpSize;
+        int n = Frames;
+        var f0 = new double[n];
+        var g = new double[n];
+        var t = new double[n];
+        var br = new double[n];
+        var v = new double[n];
+        var sp = new double[(long)n * spSize];
+        var ap = new double[(long)n * spSize];
+        BuildWindow(0, n, f0, sp, ap, g, t, br, v);
+        var spF = new float[(long)n * spSize];
+        for (long i = 0; i < spF.Length; i++) spF[i] = (float)sp[i];
+        var frames = new PFrame[n];
+        double frameSec = _cfg.HopSize / (double)_cfg.SampleRate;
+        for (int i = 0; i < n; i++) {
+            double apNum = 0, apDen = 0;
+            long off = (long)i * spSize;
+            for (int b = 1; b < spSize; b++) {
+                double spv = sp[off + b];
+                if (!double.IsFinite(spv) || spv <= 0) continue;
+                double apv = ap[off + b];
+                if (!double.IsFinite(apv) || apv < 0) apv = 0;
+                apNum += apv * spv;
+                apDen += spv;
+            }
+            var fr = new PFrame {
+                F0 = f0[i],
+                Ap = apDen > 0 ? Math.Clamp(apNum / apDen, 0.0, 0.99) : 0.0,
+                FrameIndex = i,
+                Sp = new ReadOnlyMemory<float>(spF, (int)off, spSize),
+            };
+            frames[i] = (applyModulator && _mod != null) ? _mod.Modulate(fr, i, i * frameSec) : fr;
+        }
+        return frames;
+    }
+
     public float[] RenderFull() => RenderChunk(0, Frames);
 
     /// <summary>渲染 [startFrame, startFrame + frameCount) 对应的音频。返回长度 = frameCount * HopSize。</summary>
@@ -759,6 +903,7 @@ public sealed class NoteRenderer {
     /// 为 null 时退回到 ArrayPool（一次性调用/测试用）。
     /// </summary>
     public void RenderChunkInto(int startFrame, int frameCount, Span<float> dst, RenderScratch? scratch) {
+        if (_synthKern != null) { RenderChunkIntoNew(startFrame, frameCount, dst); return; }   // K3 §12 裁K3 · P6：new 态入口**守卫一行**（classic 行逐行未动）
         if (frameCount <= 0) return;
         int expected = frameCount * _cfg.HopSize;
         if (dst.Length < expected) throw new ArgumentException($"目标缓冲太小：需要 {expected}，实际 {dst.Length}");

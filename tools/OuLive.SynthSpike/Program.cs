@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Text;
 using OuLive.Render;
+using OuLive.Synth;
 using OuLive.Render.Testing;
 
 namespace OuLive.SynthSpike;
@@ -79,6 +80,10 @@ internal sealed class Options {
     /// <summary>`--k2-ms <ms>`：K2 场景的**每音符**长度（默认 800 ms；单音符 `--ms` 语义不变）。</summary>
     public double K2Ms = 800;
 
+    // ---------------- K3（任务书 tasks/K3-流式集成.md §12 裁K3）
+    /// <summary>`--k3-driver-selftest`：阶段二 `KernelWindowDriver` 三项自证 + 暂存优先自证。</summary>
+    public bool K3DriverSelfTest;
+
     /// <summary>浅拷贝（爬梯轮用它为第二音源造一份独立的参数快照，不改动全局 <see cref="Program.Opt"/>）。</summary>
     internal Options Clone() => (Options)MemberwiseClone();
 }
@@ -143,6 +148,7 @@ public static class Program {
         if (_opt.K1cContinuity) return ReportK1.Continuity(ctx);
         if (_opt.K2Report) return ReportK2.Run(ctx);
         if (_opt.K2Ab) return ReportK2.Ab(ctx);
+        if (_opt.K3DriverSelfTest) return ReportK3.DriverSelfTest(ctx);
         return SingleRun(ctx);
     }
 
@@ -208,6 +214,7 @@ public static class Program {
                 case "--k2-ab": o.K2Ab = true; break;
                 case "--k2-report": o.K2Report = true; break;
                 case "--k2-ms": o.K2Ms = double.Parse(Value("--k2-ms") ?? "800"); break;
+                case "--k3-driver-selftest": o.K3DriverSelfTest = true; break;
             }
         }
         if (o.Legato != null) {
@@ -215,7 +222,7 @@ public static class Program {
             o.Synth = "harmonic";
         }
         if (!o.Help && !o.Report && !o.ListAliases && !o.K1Report && !o.K1Ab && !o.K1Stats && !o.K1Ladder && !o.K1cProbe
-            && !o.K1cContinuity && !o.K2Report && !o.K2Ab && o.Legato == null) {
+            && !o.K1cContinuity && !o.K2Report && !o.K2Ab && !o.K3DriverSelfTest && o.Legato == null) {
             if (o.Synth is not ("classic" or "pulse" or "harmonic")) {
                 throw new ArgumentException("必须指定 --synth {classic,pulse,harmonic}");
             }
@@ -278,6 +285,7 @@ public static class Program {
           --k2-ms <ms>           K2：场景中**每音符**长度（默认 800；单音符 --ms 语义不变）
           --k2-report            K2：跑 L1–L8 并写 artifacts\{prefix}-compare.md（**须显式 --art-prefix**）
           --k2-ab                K2：生成断奏 vs 连音成对 wav（两音源、2/4 音符双场景；**须显式 --art-prefix**）
+          --k3-driver-selftest   K3（裁K3 阶段二）：KernelWindowDriver 三项自证 + 暂存优先自证（--out 可落盘）
           --k1-ladder-alt-voicebank <dir>   爬梯报告一并测量的第二音源目录（默认不测）
           --k1-ladder-alt-lyric <别名>      第二音源别名
           --k1-ladder-alt-lyric-file <文件> 第二音源别名文件（UTF-8）

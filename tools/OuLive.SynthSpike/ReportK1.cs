@@ -1,6 +1,7 @@
 using System.Security.Cryptography;
 using System.Text;
 using OuLive.Render;
+using OuLive.Synth;
 
 namespace OuLive.SynthSpike;
 
@@ -1201,7 +1202,7 @@ internal static class ReportK1 {
             //   幅度域 Jensen 间隙（§13.4）显式建进理论列；不再依赖运行时的核/渲染状态（纯契约+常量）。
             double theoryModelDb = ClosedFormModelDb(pf, f0, PrimaryRate, MeasFrom, measTo);
             float[] Render(ulong seed, bool noise) {
-                var k = new HarmonicKernel(cfg, seed, pf.Length + 4, w.SpScale, true);
+                var k = new HarmonicKernel(cfg.SampleRate, cfg.HopSize, cfg.SpSize, seed, pf.Length + 4, w.SpScale, true);
                 k.NoiseEnabled = noise;
                 var y = Harness.RenderFrames(k, pf, pf.Length * hop);
                 k.Dispose();
@@ -1549,7 +1550,7 @@ internal static class ReportK1 {
     }
 
     static float[] RenderConst(RenderConfig cfg, PFrame[] pf, bool noise, ulong seed, int hop) {
-        var k = new HarmonicKernel(cfg, seed, pf.Length + 4, 1.0, true);
+        var k = new HarmonicKernel(cfg.SampleRate, cfg.HopSize, cfg.SpSize, seed, pf.Length + 4, 1.0, true);
         k.NoiseEnabled = noise;
         var y = Harness.RenderFrames(k, pf, pf.Length * hop);
         k.Dispose();

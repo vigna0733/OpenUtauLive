@@ -1,4 +1,4 @@
-namespace OuLive.SynthSpike;
+namespace OuLive.Synth;
 
 /// <summary>
 /// 最小相位频响构造（两核共用）：
