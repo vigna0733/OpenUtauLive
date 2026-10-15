@@ -1,0 +1,37 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <RootNamespace>OuLive.OpenUtau</RootNamespace>
+    <AssemblyName>OuLive.OpenUtau</AssemblyName>
+
+    <!-- 当前策略（见 docs/00-architecture.md §3）：直接引用用户机器上已安装的 OpenUTAU。
+         可用 -p:OpenUtauDir=... 或环境变量 OULIVE_OPENUTAU_DIR 覆盖。 -->
+    <OpenUtauDir Condition="'$(OpenUtauDir)' == '' AND '$(OULIVE_OPENUTAU_DIR)' != ''">$(OULIVE_OPENUTAU_DIR)</OpenUtauDir>
+    <OpenUtauDir Condition="'$(OpenUtauDir)' == ''">D:\OpenUtau-win-x64</OpenUtauDir>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Reference Include="OpenUtau.Core">
+      <HintPath>$(OpenUtauDir)\OpenUtau.Core.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\OuLive.Render\OuLive.Render.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <AssemblyAttribute Include="System.Reflection.AssemblyMetadataAttribute">
+      <_Parameter1>OpenUtauDir</_Parameter1>
+      <_Parameter2>$(OpenUtauDir)</_Parameter2>
+    </AssemblyAttribute>
+  </ItemGroup>
+
+  <Target Name="WarnMissingOpenUtau" BeforeTargets="ResolveAssemblyReferences" Condition="!Exists('$(OpenUtauDir)\OpenUtau.Core.dll')">
+    <Warning Text="找不到 $(OpenUtauDir)\OpenUtau.Core.dll。请设置 -p:OpenUtauDir=&lt;OpenUTAU 安装目录&gt; 或环境变量 OULIVE_OPENUTAU_DIR。" />
+  </Target>
+
+</Project>

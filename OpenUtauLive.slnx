@@ -1,0 +1,7 @@
+<Solution>
+  <Project Path="shared/OuLive.Protocol/OuLive.Protocol.csproj" />
+  <Project Path="engine/OuLive.Render/OuLive.Render.csproj" />
+  <Project Path="engine/OuLive.OpenUtau/OuLive.OpenUtau.csproj" />
+  <Project Path="engine/OuLive.Engine/OuLive.Engine.csproj" />
+  <Project Path="tools/OuLive.Spike/OuLive.Spike.csproj" />
+</Solution>

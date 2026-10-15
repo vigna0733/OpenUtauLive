@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <RootNamespace>OuLive.Render</RootNamespace>
+    <AssemblyName>OuLive.Render</AssemblyName>
+    <Optimize>true</Optimize>
+  </PropertyGroup>
+
+</Project>

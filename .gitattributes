@@ -1,0 +1,23 @@
+# 换行策略：仓库内统一按文本处理；检出到 Windows 时由 core.autocrlf 转成 CRLF。
+# 这样在 Windows 上编辑、在别的平台克隆都不会产生无意义的整文件 diff。
+* text=auto
+
+# 显式声明二进制，避免被当作文本做换行转换
+*.dll   binary
+*.exe   binary
+*.pdb   binary
+*.obj   binary
+*.lib   binary
+*.so    binary
+*.dylib binary
+*.wav   binary
+*.png   binary
+*.jpg   binary
+*.ico   binary
+*.frq   binary
+
+# PowerShell 脚本必须保持 UTF-8（BOM 由文件内容决定，不受本文件影响）
+*.ps1   text
+
+# 历史/日志类文件在 diff 里更易读
+*.md    diff=markdown

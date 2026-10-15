@@ -1,0 +1,25 @@
+# 构建产物
+bin/
+obj/
+artifacts/
+plugin/build/
+plugin/out/
+*.user
+
+# 自动生成的测试音源（tools 会重建）
+testdata/synth-voicebank/
+
+# 真实音源绝不入库
+testdata/**/*.wav
+testdata/**/oto.ini
+testdata/**/*.frq
+*.ustx
+
+# 工程文件里的本地路径
+.vs/
+.idea/
+*.DotSettings.user
+
+# Obsidian：本地界面状态因人而异，不入库（笔记与配置仍入库）
+.obsidian/workspace.json
+.obsidian/workspace-mobile.json
