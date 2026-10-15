@@ -13,7 +13,8 @@ $projects = @(
     'engine\OuLive.Render\OuLive.Render.csproj',
     'engine\OuLive.OpenUtau\OuLive.OpenUtau.csproj',
     'engine\OuLive.Engine\OuLive.Engine.csproj',
-    'tools\OuLive.Spike\OuLive.Spike.csproj'
+    'tools\OuLive.Spike\OuLive.Spike.csproj',
+    'tools\OuLive.SynthSpike\OuLive.SynthSpike.csproj'
 )
 
 $extra = @()

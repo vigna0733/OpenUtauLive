@@ -4,4 +4,5 @@
   <Project Path="engine/OuLive.OpenUtau/OuLive.OpenUtau.csproj" />
   <Project Path="engine/OuLive.Engine/OuLive.Engine.csproj" />
   <Project Path="tools/OuLive.Spike/OuLive.Spike.csproj" />
+  <Project Path="tools/OuLive.SynthSpike/OuLive.SynthSpike.csproj" />
 </Solution>

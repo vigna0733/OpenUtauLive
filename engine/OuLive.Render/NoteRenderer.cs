@@ -604,6 +604,15 @@ public sealed class NoteRenderer {
     /// <summary>延音区（源帧区间），供诊断与测试使用。</summary>
     public (int Start, int End) SustainRegion => (_loopStartFrame, _loopEndFrame);
 
+    /// <summary>
+    /// 输出帧坐标下"1:1 段结束、延音段开始"的位置（= <c>_sustainStartOutFrame</c> 的只读暴露）。
+    /// **K0 复审白名单①**：唯一允许的 <c>OuLive.Render</c> 新增（只增不减、合成行为零改动），
+    /// 供复用方（<c>tools/OuLive.SynthSpike</c>）直接引用 NoteRenderer 的延音段口径，
+    /// 而不必自己重写/推断"哪一帧开始是稳态帧"。语义见构造函数里的
+    /// <c>_sustainStartOutFrame = max(1, loopEnd - srcStart)</c>。
+    /// </summary>
+    public int SustainStartOutFrame => _sustainStartOutFrame;
+
     /// <summary>输出帧 i 的基频（Hz）；清音帧为 0。</summary>
     public double F0At(int outputFrame) {
         int srcFrame = SourceFrameAt(outputFrame);

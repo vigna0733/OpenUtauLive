@@ -2719,3 +2719,120 @@ for (int f = 0; f < 7; f++) { int len = baseLen * (1 + 0.25*f); ... }
 1. 用 `edit` 工具改 `.ps1` 会**丢掉 BOM** ✗ ⇒ PowerShell 5.1 按 GBK 读 ⇒ 假名全乱 ✓
    ⇒ **改完必须补 BOM** ✓（本轮反复踩了三次 ✓）；
 2. 在双引号字符串里嵌套 `$()` 与引号极不可靠 ✗ ⇒ 改为**全部用 `-f` 格式化** ✓ 一次通过 ✓。
+
+---
+
+## V101 · K0 合成核尖峰：两候选核与 worldline 的同特征仪器对比
+
+**断言**：核 A（最小相位脉冲声码器）/ 核 B（谐波正弦+噪声流式核）的
+「确定性 / 分块==整段 / Reset 可重渲」是**构造性质**（逐位 sha256），两核 RTF/分配满足流式前提；
+谱保真度按 R-31 能量加权分段 LSD 给出（含能量占比列）⇒ 为 docs/10 §6 选型提供数据。
+**（2026-10-15 复审 R1–R10 + **R3b 电平物理标定** + **本轮 M1–M6 修复** + **发布方裁定 C1/C2 挂账**后重测；本记录已与两份报告逐条对齐。）**
+
+* 手段：`tools/OuLive.SynthSpike`（net10.0）。**只读复用** `OuLive.Render` 的
+  `NoteRenderer` 公开入口取"同一份特征"（`RenderChunkInto(0, Frames, dst, RenderScratch)` +
+  **K0 复审白名单①新增的公开只读 `SustainStartOutFrame`**）；classic 列仍走
+  `Worldline.WorldSynthesis` 封装，**未重写区间选择/延音帧逻辑**。无 NuGet 依赖。
+* 两份报告：`artifacts/k0-compare.md`（合成音源 `testdata/synth-voicebank`，别名 a，tone=55=196 Hz）
+  与 `artifacts/k0real-compare.md`（真实音源 `重音テト単独音`，别名「あ」，tone=63=311.13 Hz）——
+  **R7**：报告文件名随 `--art-prefix`（`k0` / `k0real`），互不覆盖。契约偏差表 **v5（D1–D29；本轮 M1–M6 + C1/C2 挂账）** 在报告 §2.5。
+
+**实测（合成音源 testdata/synth-voicebank，别名 a，tone=55=196 Hz，1500 ms）**
+
+| 项 | pulse | harmonic |
+|---|---|---|
+| A1 确定性（两次运行 sha256） | 相等 ✅ | 相等 ✅ |
+| A2 分块==整段（chunk-ms=30） | 相等 ✅（构造性质） | 相等 ✅（构造性质） |
+| A3 Reset 可重渲（1 s） | 相等 ✅ | 相等 ✅ |
+| A4 周期事件/台阶（三列并集，R8） | **尖峰仅在起音（≤50 ms）✓（由 ❌ 翻转为 ✓，见 D27）** | ZCR 尖峰在 400/410 ms、非周期 ⇒ ❌ |
+| A4 电平轮廓 max/中位 | 1.11 | 1.06 |
+| A5 归一化谱形状差 vs classic | 2.33 dB（3 段口径 / Spike 口径同值）⇒ ⚠ | 0.79 dB / 0.79 dB ⇒ ✅ |
+| A5 动态包络差 | 0.87 dB | 0.58 dB |
+| A6 跨采样率（44.1k vs 48k 包络相关） | 0.9996 ✅ | 0.9996 ✅ |
+| A7 RTF（30 s，**流式 chunk**，R6） | 0.0174 ✅ | 0.0558 ✅（≤0.5 ⇒ **C# 维持**） |
+| A8 稳态分配（流式首块后，R6） | 0 B/秒 ✅ | 0 B/秒 ✅ |
+| 降级帧 | 0 | 0 |
+
+**实测（真实音源 重音テト単独音「あ」，tone=63）**：A1–A3 全绿；A4 = pulse ❌（ZCR 500/510/740 ms 非周期）/
+harmonic ✅（尖峰仅在起音）；A4 电平比 1.18 / 1.16；A5 归一化谱形状差 = pulse **0.52 dB**（Spike 口径 0.52）/
+harmonic **0.45 dB**（Spike 口径 0.43）（`--amp-convention sum` 对照为 **4.88** / 1.55 dB）；
+A6 = pulse 0.9994 ✅ / harmonic 0.9994 ✅；A7 RTF = 0.0204 / 0.0422；A8 = 0 B/秒；
+延音段谱步进比 = classic 0.262（分析器地板）/ pulse **3.661** / harmonic 3.598。
+
+**§7.4 噪声/谐波功率比（真实窗口延音段，能量加权 ap）**：合成 **−24.43 dB vs 理论 −24.52 dB**（偏差 0.09）；
+真实 **−22.09 dB vs 理论 −21.96 dB**（偏差 −0.13）。
+
+**R1–R10 复审修复 + R3b 电平物理标定 + M1–M6 要点（数字见两报告）**：
+
+- **M1（校准注入路径已删）**：`Harness.Calibrate` 只**测量 + 打印**延音段 p50 诊断，**不折算、不写回内核**（≤6 dB 自动施加分支已删）；
+  内核 `Gain` 唯一来源 = CLI 语义（K0 无 `--gain` ⇒ 恒 1.0）；判据依据 docs/10 §4.7「禁止整段统计型非因果常数」（偏差表 **D13/D17**）。
+- **R1** 核 A 脉冲 jitter 键改为**绝对输出位置** ⇒ §12.1 自检「相邻帧重叠区脉冲位置集合逐位相同」= 是（合成音源）/ **否**（真实音源，见 **C2 挂账**）；
+  **pulse A6 由 0.9908 ❌ 提升到 0.9996 ✅**；**A4 pulse（合成音源）由 ❌ 翻转为 ✓（见 D27）**。
+- **R2** 核 B 清/浊**双向** 2 帧斜坡真正生效（清音帧沿用最后浊音 f0 + 原始幅度，`kMax=0` 不再整帧置零）⇒
+  边界跳变/稳态跳变 = 浊→清 0.912、清→浊 0.851（判据 ≤1.5，报告 §6.1）。
+- **R3** 核 B 噪声功率与谐波路统一为 `ap/(1−ap)×谐波功率` ⇒ ap∈{0,0.2,0.5} 扫描偏差 0.00/0.02/0.02 dB（≤1 dB）。
+- **R3b（电平物理标定）** 两核绝对电平改由 sp 的**物理量纲**直接推导，删除非因果的 `SpScale=1/末帧 sp 均值`：
+  - 线幅度基准（Parseval：Σ_b\|X_b\|²=N·Σ_n\|x_n w_n\|²，WORLD 单位能量窗 Σw²=1，谐波双边瓣能量 2·S_k）：
+    **A_k = 2·√(S_k/N)**（S_k = ±2 bin 带内功率和，N=2048）；
+  - 核 A 用「脉冲串（滤波前第 k 线幅度 2c/T）× 最小相位滤波器 \|H\|=√sp」实现同一周期项 ⇒ 单样本脉冲幅度 **c = T·√(B(1−ap)/N)**（B=±2 带 bin 数=5）。
+- **M2（总功率 = sp）** 谐波周期项乘 **√(1−ap)**（`HarmonicKernel._raw` 应用时乘）⇒ 两核总功率 = (1−ap)sp + ap·sp = **sp**
+  （修正前核 B 总功率 = sp/(1−ap)，与核 A 不一致）；偏差表 **D26** 同步。**总电平 ap 扫描**（模型隔离口径 f0=44100/256，脉冲路未动）：
+  合成 pulse 0.0445 / harmonic 0.0043 dB，真实 pulse 0.0296 / harmonic 0.0059 dB —— **两核均 ≤0.05 dB ✅**。
+- **M4** 偏差表 D27 机理句改正：ZCR 对整体幅度不变 ⇒ 翻转与电平常数无关；真正原因是 R3b 把核 A 噪声方差锚定到**本帧周期路功率**（此前锚定在常数 `1/周期`）使噪声/周期比稳定在 `ap/(1−ap)`。
+  **口径澄清（本轮降级为符合证据的表述）**：`≤0.02 dB` 为**构造帧口径**（ap 扫描）；**真实窗口**偏差 **0.09/0.13 dB**（§7.4）；『不再逐帧漂移 / 翻转因果』为**机理推断，未做反事实重测**。
+- **R4** 偏差表 D1 数字改由 §7.3 同源计算（不再硬编码），删除无实测支撑引用（D2「被判清音」、D3「3.6 dB」）。
+- **R5** 本 V101 与报告 §6/§7/§8/§9/§13/§14/§15 逐条对齐。
+- **R6** A8 改为**流式 chunk 首块之后**测分配/秒（原整段路径恒为 0，无判据意义）。
+- **R7** 报告文件名随 `--art-prefix`；重跑 `k0real` 后合成报告 sha256 不变（已实测）。
+- **R8** A4 判定纳入 RMS/ZCR/跳变三列并集，判语与表自洽（classic 的 ZCR 尖峰如实照录）。
+- **R9** 偏差表补登记 9 条（SpScale/Calibrate 非因果性、harmonic 量级偏移〔实测 +44.35 合成 / +41.92 真实〕、脉冲路 20 Hz 下限、
+  核 B 噪声 OLA 插值、D6 −33 音分、D15/D11 措辞、WorldSynthesis 调用链）；另有 **D25**（R3 暴露的 `PFrame.Ap` 能量加权归约）。
+- **M5（`Program.cs` 改动清单，逐行登记）**：本轮 `Program.cs` 仅 4 处、**无电平行为其它变更**（判据依据 docs/10 §4.7「禁止整段统计型非因果常数」）：
+  - `Program.cs:42` 新增内核输出增益的**唯一来源**常量 `internal const double CliGain = 1.0;`（K0 无 `--gain` ⇒ 1.0；文档注释在 `:39–41`）；
+  - `Program.cs:321–323`（`SingleRun`）`double gain = CliGain;` + `if (synth != "classic") { Harness.Calibrate(ctx, synth, rate, out string log); Console.WriteLine(log); }` —— 标定**只诊断、不写回**（注释「M1：只诊断，不写回 Gain」）；
+  - `Program.cs:348–350`（`AssertEqual`）同上：`double gain = CliGain;` + 只诊断的 `Harness.Calibrate`；
+  - `Program.cs:389–391`（`AssertReset`）`Harness.Calibrate(...)` 只诊断 + `Harness.Create(synth, cfg, _opt.Seed, frames + 4, w.SpScale, CliGain, ...)` 引用 `CliGain`。
+- **R10 / M6** 构建表述「新项目 0 警告（全仓库既有警告 10 条：Protocol 2 / Render 1 / Engine 5 / Spike 2）」；
+  电平门表述收敛为「**总电平 p50 ±2 dB**（三分量为构成分解，噪声路无 classic 对照故不做 p50 门）」。
+- **C1（挂账，发布方裁定 `tasks/K0 §11 C1`；不阻塞 K0 关闭，偏差表 D28）**：脉冲路噪声锚点取 |H| 用**最近 bin** `Math.Round(k·f0·n/Fs)`（`PulseKernel.cs:91`）在**任意 f0** 下有 **0.15–0.19 dB** 既有近似 ⇒ **真实 f0** 下脉冲路**总 RMS 扫描残差 ~0.07 dB**。
+  §7.4 的 K0 门用**模型隔离口径 f0 = 44100/256**（真实 f0 数字不作门）；修复**去向** = **频率插值**取 |H|（挂账；pulse 为对照核）。
+- **C2（挂账，发布方裁定 `tasks/K0 §11 C2`；不阻塞 K0/K1，偏差表 D29）**：R1 重叠脉冲自检在**真实音源 ✗**（**71 个重叠脉冲 / 23 对帧、集合不相同**；合成音源 ✓，46 个脉冲，报告 §12.1）；
+  属**非整数周期**下**抖动键**的既有鲁棒性问题、**pulse 独有**（pulse 为对照核；K0 主线 = harmonic）。记录在案、不阻塞；若 K3 集成时 harmonic 出现同型问题则立即升级为必修。
+
+**实测电平（延音段逐帧 RMS 比对 classic）**：**总电平 p50** = 合成 pulse **−0.03** / harmonic **−0.03** dB；
+真实 pulse **−1.73** / harmonic **−1.75** dB（均在 ±2 dB 内；**物理推导后无需校准**，M1）。
+修复前记录（存档）：`harmonic` 原 +44.35 dB（合成）/ +41.92 dB（真实）的"模型错误"分支已随 R3b 解除（报告 §13.4）。
+
+**A9 主引擎回归（§5，全绿）**：
+
+| 命令 | 退出码 | 关键输出 | 原始日志 |
+|---|---|---|---|
+| `scripts\build.ps1` | 0 | 全部构建完成（Release）；新项目 0 警告 | `artifacts\k0-reg-build.txt` |
+| `scripts\verify-abi.ps1` | 0 | ABI 校验通过：25 项全部一致 | `artifacts\k0-reg-abi.txt` |
+| `engine\OuLive.Engine --selftest` | 0 | == 自检通过 ==（有声音；欠载 0；overrun 0） | `artifacts\k0-reg-selftest.txt` |
+| `scripts\cross-lang-check.ps1` | 0 | 跨语言端到端验证通过（underrun=0 overrun=0） | `artifacts\k0-reg-crosslang.txt` |
+
+**命令**：
+
+```powershell
+powershell -NoProfile -File scripts\build.ps1          # 已含新项目 tools\OuLive.SynthSpike
+dotnet run --project tools\OuLive.SynthSpike -c Release -- --voicebank testdata\synth-voicebank --lyric a --report --art-prefix k0
+dotnet run --project tools\OuLive.SynthSpike -c Release -- --voicebank testdata\synth-voicebank --lyric a --synth pulse    --assert-equal chunk,whole   # 退出码 0
+dotnet run --project tools\OuLive.SynthSpike -c Release -- --voicebank testdata\synth-voicebank --lyric a --synth harmonic --assert-equal chunk,whole   # 退出码 0
+dotnet run --project tools\OuLive.SynthSpike -c Release -- --voicebank testdata\synth-voicebank --lyric a --synth pulse    --assert-reset               # 退出码 0
+dotnet run --project tools\OuLive.SynthSpike -c Release -- --voicebank testdata\synth-voicebank --lyric a --synth harmonic --assert-reset               # 退出码 0
+```
+
+**结论**：
+- **核 B（harmonic）**：三条构造性质成立、RTF 0.0558（合成）/ 0.0422（真实）30 s 流式、零稳态分配、
+  谱形状差在合成/真实音源上 0.79 / 0.45 dB，噪声功率已按 `ap/(1−ap)` 与谐波路统一（M2 后总功率 = sp）；
+  **总电平经 R3b 物理推导后进入 ±2 dB**（p50 −0.03 dB 合成 / −1.75 dB 真实，**无需校准**，M1 注入路径已删，docs/10 §4.7 满足）。
+- **核 A（pulse）**：构造性质成立、跨采样率一致性 0.9996/0.9994；
+  总电平经 R3b 后进入 ±2 dB（p50 −0.03 dB 合成 / −1.73 dB 真实）；合成音源 A4 的 ZCR 非周期尖峰在 R 系列激励修复后消失（判定转 ✓），
+  真实音源 A4 仍有非周期 ZCR 尖峰、A5 谱形状差 2.33 dB（合成）⇒ 作对照保留，不推荐直接进 K1。
+- **未验证/留作后续**：延音活气（K1）、连音 morph（K2）、听感 AB（K4，仅所有者可做）；
+  两核的"是否优于 worldline"由 A5 数字与所有者听感共同裁定。
+- **挂账（发布方裁定 tasks/K0 §11 C1/C2；均不阻塞 K0 关闭；pulse 为对照核）**：**C1** = pulse 噪声锚点按**最近 bin** 取 |H|（`PulseKernel.cs:91`）在任意 f0 下有 0.15–0.19 dB 近似 ⇒ 真实 f0 下总 RMS 扫描残差 ~0.07 dB（§7.4 隔离口径 f0=44100/256 为门；**修复去向 = 频率插值**，偏差表 D28）；**C2** = R1 重叠脉冲自检**真实音源 ✗**（71 脉冲 / 23 对帧、集合不相同；合成音源 ✓），非整数周期抖动键的既有鲁棒性问题、**pulse 独有**（§12.1，偏差表 D29）。
+- **非阻塞项（给 K3）**：核 B θ 不取模的长流式精度漂移；A5 归一化 Jensen 近似（±6 dB 增益扰动实测 LsdNormalized 变化 = **1.4708 dB** 合成 / **0.8847 dB** 真实 —— R3b 把电平对齐后该近似的敏感性显形，K3 建议改显式归一化，见报告 §16.2 / §13.4）。
+
+
