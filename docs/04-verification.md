@@ -3146,3 +3146,40 @@ dotnet run --project tools\OuLive.SynthSpike -c Release --no-build -- --voiceban
 
 **命令**：见 `artifacts/k3-compare.md` §4.2/§4.5/§4.6/§4.9。
 **偏差表 v18（D68–D75，只加不改）** 见 `artifacts/k3-compare.md` §6。
+
+---
+
+## V108 · K4-R11 复核轮：R11 按 MIDI 57 重参照 + 门重算 + classic 侧豁免
+
+**依据**：`tasks/K3-流式集成.md` §13（R11 = FL 真机双路一致性硬门）+ 发布方**裁K4-R11**：
+所有者真机实录音高实测 = **MIDI 57（A3）**，任务书原写 **MIDI 69（A4）**属**我方指引错误**
+（FL 界面 C5=MIDI 60 ⇒ 其「A4」= MIDI 57）⇒ **不重录**，离线参照**改 `--note 57` 重渲**。
+报告 `artifacts/r11-report.md` §10–§14；原始输出 `artifacts/r11-rerun-raw.txt`。
+
+**1. 重参照（覆盖性质；D76）** —— `artifacts\r11-offline-{classic,new}.wav` 按 MIDI 57 重渲并**覆盖**（同 k4-report §A4 命令，**仅** `--note 69:0:2000`→`57:0:2000`）：
+- `r11-offline-classic.wav`：`F33800E5…`(@69) → **`F16ADDD7…`(@57)**；`r11-offline-new.wav`：`A036CCB8…`(@69) → **`32B16248…`(@57)**；
+- 属**参照修正**（非事故）：旧 @69 sha 已按 D76 归档、可随时 `--note 69` 再生成；重渲与轮 1 ad-hoc `r11-offline57-*.wav` **逐字节相同**（确定性旁证）。
+
+**2. new 侧三门重算**（`live-mono-new` ↔ `r11-offline-new@57`；公共稳态段口径：live 370–1770 ms、offline 250–1650 ms，等长 61,740 帧）：
+
+| 门 | 判据 | 读数 | 判定 |
+|---|---|---|---|
+| 门1 | 逐帧 RMS **包络相关 ≥ 0.99**（`--diff-envelope`） | **稳态段 0.9964**（全文件 0.9664，差=live 真实收音释放 vs 离线 `--no-release`） | ✅ |
+| 门2 | **无周期事件**（`--periodicity`：非起音尖峰=0） | 非起音尖峰 **0**（live-new 尖峰仅起音/收音；offline-new 仅起音） | ✅ |
+| 门3 | **无断音形态**（`--notes`：无台阶/塌陷） | **0 重新起音 / 0 深度下陷** | ✅ |
+| 谱补充 | R-31 能量加权 `--spectra` | f0 偏差 **2 音分**（音高对齐 ✅）；归一化 LSD **18.54 dB**（谱倾斜，见 D78） | 记录 |
+
+**3. classic 侧豁免（D77）** —— 依裁**取消** classic 的 numeric 对照（`--spectra` 对 live-classic 返回 **0/141** 有声帧，WORLD/pyin 无法分析）；
+缺陷账登记 **20 ms 间梳状（50 Hz 间梳）**：live-classic 频峰落 **150/200/250/400/450 Hz**（50 Hz 栅格）、**220/440 Hz 处仅 −61.5 / −54.7 dB**（基频缺失）、谱自相关@50 Hz = **0.586**（控制@70 Hz = −0.02）；对照 live-new 为 220 Hz 谐波列、无梳。
+**待 K3b/回退文档注记**（已落 `docs/07-已知良好配置.md` 回退节 + `artifacts/k4-report.md` §A5-r2）。
+
+**4. 编号语义（D76/D77/D78；偏差表 v18 → v19）**：
+- **D76 = 我方指引错误（FL A4=MIDI57）**（吸收轮 1 报告-local D81）；
+- **D77 = classic live 20 ms 梳伪影登记**（吸收轮 1 D82）；
+- **D78 = 监听链倾斜签名归档**（18.5 dB 谱包络倾斜 → FL 监听/录制链，非新核活气；吸收轮 1 D84）；
+- 号段承接权威表 `k3-compare.md` §6 **v18（D68–D75）** ⇒ **偏差表 v19**（全文与编号核对见 `artifacts/r11-report.md` §13）。
+
+**5. 回归 / 构建**：本轮**未重编译**（engine 8 产物 sha 与 k4-report §0 全等 ⇒ `_runtime` 无变化）；
+engine `--selftest` classic（峰值 0.2804、欠载 0）/ new realtime-512（峰值 0.1377、欠载 0）**双双通过**；`verify-abi` **25 项全过**（输出 `artifacts\r11-reg-selftest-*.txt` / `r11-reg-abi.txt`）。
+
+**命令**：重渲 / 三门 / 缺陷复测逐条见 `artifacts/r11-report.md` §10/§11/§12；偏差表 v19 见同报告 §13。

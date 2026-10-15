@@ -84,6 +84,14 @@ internal sealed class Options {
     /// <summary>`--k3-driver-selftest`：阶段二 `KernelWindowDriver` 三项自证 + 暂存优先自证。</summary>
     public bool K3DriverSelfTest;
 
+    // ---------------- R11（K4 · 真机双路一致性）：一次性音频格式转换入口（工具侧，只读复用 WavReader）
+    /// <summary>`--convert-stereo &lt;in&gt; &lt;out&gt;`：正规 RIFF walk 读入（JUNK/fact 等前缀块 + 立体声逐帧平均），
+    /// 写 **mono float32**。用于把所有者 FL 真机录音（stereo float32）转成与离线素材同口径的 mono 素材。
+    /// 只依赖 <see cref="OuLive.Render.WavReader"/>（已支持块遍历 + 多声道平均），**不改读侧**。</summary>
+    public string? ConvertStereoIn;
+    /// <summary>`--convert-stereo` 的输出路径。</summary>
+    public string? ConvertStereoOut;
+
     /// <summary>浅拷贝（爬梯轮用它为第二音源造一份独立的参数快照，不改动全局 <see cref="Program.Opt"/>）。</summary>
     internal Options Clone() => (Options)MemberwiseClone();
 }
@@ -127,6 +135,9 @@ public static class Program {
         string root = FindRepoRoot();
         PrintFingerprint();
         BinHzSelfCheck();
+
+        // R11 转换入口：与合成核无关，早退（不 Prepare 音源上下文）。
+        if (_opt.ConvertStereoIn != null || _opt.ConvertStereoOut != null) return ConvertStereo(root);
 
         if (_opt.ListAliases) {
             string dir0 = ResolveVoicebankDir(root);
@@ -215,6 +226,13 @@ public static class Program {
                 case "--k2-report": o.K2Report = true; break;
                 case "--k2-ms": o.K2Ms = double.Parse(Value("--k2-ms") ?? "800"); break;
                 case "--k3-driver-selftest": o.K3DriverSelfTest = true; break;
+                case "--convert-stereo": {
+                    int at0 = Array.IndexOf(args, "--convert-stereo");
+                    if (args.Length < at0 + 3) throw new ArgumentException("--convert-stereo 需要两个参数：<in> <out>");
+                    o.ConvertStereoIn = args[at0 + 1];
+                    o.ConvertStereoOut = args[at0 + 2];
+                    break;
+                }
             }
         }
         if (o.Legato != null) {
@@ -222,7 +240,8 @@ public static class Program {
             o.Synth = "harmonic";
         }
         if (!o.Help && !o.Report && !o.ListAliases && !o.K1Report && !o.K1Ab && !o.K1Stats && !o.K1Ladder && !o.K1cProbe
-            && !o.K1cContinuity && !o.K2Report && !o.K2Ab && !o.K3DriverSelfTest && o.Legato == null) {
+            && !o.K1cContinuity && !o.K2Report && !o.K2Ab && !o.K3DriverSelfTest && o.Legato == null
+            && o.ConvertStereoIn == null) {
             if (o.Synth is not ("classic" or "pulse" or "harmonic")) {
                 throw new ArgumentException("必须指定 --synth {classic,pulse,harmonic}");
             }
@@ -286,6 +305,7 @@ public static class Program {
           --k2-report            K2：跑 L1–L8 并写 artifacts\{prefix}-compare.md（**须显式 --art-prefix**）
           --k2-ab                K2：生成断奏 vs 连音成对 wav（两音源、2/4 音符双场景；**须显式 --art-prefix**）
           --k3-driver-selftest   K3（裁K3 阶段二）：KernelWindowDriver 三项自证 + 暂存优先自证（--out 可落盘）
+          --convert-stereo <in> <out>  R11：正规 RIFF walk 读入（JUNK/fact 前缀块 + 立体声平均）→ 写 mono float32
           --k1-ladder-alt-voicebank <dir>   爬梯报告一并测量的第二音源目录（默认不测）
           --k1-ladder-alt-lyric <别名>      第二音源别名
           --k1-ladder-alt-lyric-file <文件> 第二音源别名文件（UTF-8）
@@ -665,6 +685,98 @@ public static class Program {
         }
         second = b;
         return a;
+    }
+
+    // ------------------------------------------------------------------ R11 转换（立体声 → 单声道）
+    /// <summary>
+    /// R11（K4 §2.A4/A5）：把所有者 FL 真机录音（stereo float32，RIFF=JUNK+fmt+**fact**+data）转成与离线素材同口径的
+    /// **mono float32**。做法 = **正规 RIFF walk**（遍历块、取 data）交给 <see cref="WavReader.Read"/>（其已实现块遍历 +
+    /// 多声道逐帧平均 + float32）→ <see cref="AudioIo.WriteMonoFloat"/> 写盘。**不改读侧**（WavReader 无需补丁）。
+    /// 用法： --convert-stereo &lt;in.wav&gt; &lt;out.wav&gt;
+    /// </summary>
+    internal static int ConvertStereo(string root) {
+        if (_opt.ConvertStereoIn == null || _opt.ConvertStereoOut == null) {
+            Console.Error.WriteLine("用法：--convert-stereo <in.wav> <out.wav>");
+            return 1;
+        }
+        string inPath = Resolve(root, _opt.ConvertStereoIn);
+        string outPath = Resolve(root, _opt.ConvertStereoOut);
+        Console.WriteLine();
+        Console.WriteLine("== R11 立体声 → 单声道（正规 RIFF walk + WavReader 复用）==");
+        Console.WriteLine($"  输入            {inPath}");
+
+        var h = ProbeRiff(inPath);
+        int bytesPerFrame = (h.Bits / 8) * h.Channels;
+        int expected = bytesPerFrame > 0 ? h.DataSize / bytesPerFrame : 0;
+        Console.WriteLine($"  fmt             format={h.Format}（{(h.Format == 3 ? "IEEE float" : "PCM")}）"
+                          + $" channels={h.Channels} rate={h.Rate} bits={h.Bits} byteRate={h.ByteRate} blockAlign={h.BlockAlign}");
+        Console.WriteLine($"  data            偏移={h.DataOffset} 长度={h.DataSize}"
+                          + $" ⇒ 期望帧数 = dataSize/(bits/8×channels) = {h.DataSize}/{bytesPerFrame} = {expected}");
+
+        var (samples, rate) = WavReader.Read(inPath);
+        bool framesOk = samples.Length == expected;
+        Console.WriteLine($"  WavReader.Read  {samples.Length} 帧 @ {rate} Hz（{samples.Length * 1000.0 / rate:F2} ms）"
+                          + $" ⇒ {(framesOk ? "与 dataSize 推算一致 ✓" : $"**与推算 {expected} 不一致 ✗**")}");
+        double inPeak = Peak(samples), inRms = Rms(samples);
+        Console.WriteLine($"  输入 mono 电平  峰值 {inPeak:F5} / RMS {inRms:F5}");
+
+        AudioIo.WriteMonoFloat(outPath, samples, rate);
+        var fi = new FileInfo(outPath);
+        Console.WriteLine($"  输出            {outPath}（{fi.Length} B）");
+
+        var (back, backRate) = WavReader.Read(outPath);
+        double outPeak = Peak(back), outRms = Rms(back);
+        bool readbackOk = back.Length == samples.Length && backRate == rate;
+        bool peakOk = inPeak > 0 && inPeak <= 1.0 + 1e-3;
+        string sha = AudioIo.Sha256(samples);
+        Console.WriteLine($"  回读输出        {back.Length} 帧 @ {backRate} Hz，峰值 {outPeak:F5} / RMS {outRms:F5}"
+                          + $" ⇒ {(readbackOk ? "可读且帧数/采样率一致 ✓" : "**回读不一致 ✗**")}");
+        Console.WriteLine($"  自检            帧数={framesOk}，回读={readbackOk}，峰值(0,1]={peakOk}，样本 sha256={sha}");
+        bool ok = framesOk && readbackOk && peakOk;
+        Console.WriteLine(ok ? "== 转换自检通过 ✓ ==" : "== 转换自检**失败** ✗ ==");
+        return ok ? 0 : 2;
+    }
+
+    static string Resolve(string root, string path) =>
+        Path.IsPathRooted(path) ? path : Path.Combine(root, path);
+
+    /// <summary>正规 RIFF walk（只读诊断）：打印块清单与 fmt/data，返回关键字段。供转换自检"帧数 = dataSize/(bits/8·ch)"用。</summary>
+    internal static RiffHeader ProbeRiff(string path) {
+        using var fs = File.OpenRead(path);
+        using var br = new BinaryReader(fs);
+        string Id() => new string(br.ReadChars(4));
+        if (Id() != "RIFF") throw new InvalidDataException($"{path}: 不是 RIFF");
+        int riffSize = br.ReadInt32();
+        if (Id() != "WAVE") throw new InvalidDataException($"{path}: 不是 WAVE");
+        Console.WriteLine($"  文件            {Path.GetFileName(path)}：{fs.Length} B，RIFF 声明 {riffSize} B");
+        var h = new RiffHeader();
+        int guard = 0;
+        while (fs.Position + 8 <= fs.Length && guard++ < 64) {
+            long cStart = fs.Position;
+            string id = Id();
+            int size = br.ReadInt32();
+            Console.WriteLine($"    块 '{id}' size={size} @{cStart}");
+            if (id == "fmt ") {
+                h.Format = br.ReadInt16(); h.Channels = br.ReadInt16(); h.Rate = br.ReadInt32();
+                h.ByteRate = br.ReadInt32(); h.BlockAlign = br.ReadInt16(); h.Bits = br.ReadInt16();
+            } else if (id == "data") {
+                h.DataOffset = fs.Position;
+                h.DataSize = size;
+            }
+            long next = cStart + 8 + size + (size & 1);
+            if (next <= cStart || next > fs.Length) {
+                Console.WriteLine($"      → 下一块 @{next} 越界/无进展，停止遍历（尾部不完整或截断）");
+                break;
+            }
+            fs.Position = next;
+        }
+        return h;
+    }
+
+    internal sealed class RiffHeader {
+        public int Format, Channels, Rate, ByteRate, BlockAlign, Bits;
+        public long DataOffset = -1;
+        public int DataSize = -1;
     }
 
     // 供 Report 使用
