@@ -151,7 +151,8 @@ internal static class Harness {
         return k;
     }
 
-    static void FillFrames(SourceWindow w, int start, PFrame[] buffer) {
+    static void FillFrames(SourceWindow w, int start, PFrame[] buffer, SustainModulator? mod) {
+        double frameSec = (double)w.Hop / w.Fs;
         for (int i = 0; i < buffer.Length; i++) {
             int f = start + i;
             var fr = buffer[i];
@@ -159,11 +160,14 @@ internal static class Harness {
             fr.Ap = w.Ap[f];
             fr.FrameIndex = f;
             fr.Sp = new ReadOnlyMemory<float>(w.Sp, f * w.SpSize, w.SpSize);
+            if (mod != null) buffer[i] = mod.Modulate(fr, f, f * frameSec);      // off = null ⇒ 原路径逐位不变
         }
     }
 
-    /// <summary>核渲染：整段 / 分块两条路径（同一个状态机语义 ⇒ 应逐位一致）。</summary>
-    public static RenderStats RenderKernel(SynthKernel kernel, SourceWindow w, int rate, bool whole, int chunkFrames) {
+    /// <summary>核渲染：整段 / 分块两条路径（同一个状态机语义 ⇒ 应逐位一致）。
+    /// <paramref name="mod"/> = null 时**与 K0 逐位一致**（调制器零调用）。</summary>
+    public static RenderStats RenderKernel(SynthKernel kernel, SourceWindow w, int rate, bool whole, int chunkFrames,
+                                           SustainModulator? mod = null) {
         int n = w.Frames, hop = w.Hop;
         var result = new float[(long)n * hop];
         int blockFrames = whole ? n : Math.Max(1, chunkFrames);
@@ -176,7 +180,7 @@ internal static class Harness {
         var sw = Stopwatch.StartNew();
 
         if (whole) {
-            FillFrames(w, 0, buffer);
+            FillFrames(w, 0, buffer, mod);
             kernel.Push(buffer);
             int total = 0;
             while (total < result.Length) {
@@ -190,7 +194,7 @@ internal static class Harness {
             bool first = true;
             for (int start = 0; start < n; start += blockFrames) {
                 // 末块不足时用"末帧副本"补齐（frameIndex 钳到末帧 —— 它只影响 n*hop 之后的样本，不改已输出区间）
-                FillFramesClamped(w, start, buffer);
+                FillFramesClamped(w, start, buffer, mod);
                 kernel.Push(buffer);
                 int off = start * hop;
                 int need = Math.Min(blockFrames * hop, result.Length - off);
@@ -223,7 +227,8 @@ internal static class Harness {
         };
     }
 
-    static void FillFramesClamped(SourceWindow w, int start, PFrame[] buffer) {
+    static void FillFramesClamped(SourceWindow w, int start, PFrame[] buffer, SustainModulator? mod) {
+        double frameSec = (double)w.Hop / w.Fs;
         for (int i = 0; i < buffer.Length; i++) {
             int f = Math.Min(start + i, w.Frames - 1);
             var fr = buffer[i];
@@ -231,6 +236,7 @@ internal static class Harness {
             fr.Ap = w.Ap[f];
             fr.FrameIndex = f;
             fr.Sp = new ReadOnlyMemory<float>(w.Sp, f * w.SpSize, w.SpSize);
+            if (mod != null) buffer[i] = mod.Modulate(fr, f, f * frameSec);
         }
     }
 
@@ -278,17 +284,58 @@ internal static class Harness {
         };
     }
 
-    /// <summary>统一渲染入口（含 classic）。</summary>
-    public static RenderStats Render(Context ctx, string synth, int rate, bool whole, int chunkFrames, double gain) {        var w = ctx.Window(rate);
+    /// <summary>
+    /// K1：调制器工厂。`--sustain-mod off` ⇒ **返回 null**（Harness 不构造、不调用 ⇒ off = 零代码路径，B1 逐位锚）。
+    /// 弯音窗（`--bend-test`）= 延音段的**中间三分之一**（"延音中段"，可复现，公式见报告偏差表 v6）。
+    /// </summary>
+    public static SustainModulator? ModulatorFor(Context ctx, int capacity, int sustainStart,
+                                                 int bendFrom = -1, int bendTo = -1) {
+        var o = ctx.Opt;
+        if (o.SustainMod != "on") return null;
+        var cfg = ModConfig.Preset().WithCli(o.ModDepth, o.ModJitterCents, o.LevelDeltaMaxDb);
+        var mod = new SustainModulator(cfg, unchecked((int)o.ModSeed)) { SustainStartFrame = sustainStart };
+        if (o.BendTest.HasValue) {
+            mod.BendCents = o.BendTest.Value;
+            mod.BendFromFrame = bendFrom;
+            mod.BendToFrame = bendTo;
+        }
+        mod.EnsureCapacity(capacity);
+        return mod;
+    }
+
+    /// <summary>`--bend-test` 的注入窗：延音段的中间三分之一（[S+(N−S)/3, S+2(N−S)/3)）。</summary>
+    public static (int From, int To) BendWindow(SourceWindow w) {
+        int s = Math.Max(0, w.SustainStartOut), n = w.Frames;
+        int span = Math.Max(0, n - s);
+        return (s + span / 3, s + 2 * span / 3);
+    }
+
+    /// <summary>统一渲染入口（含 classic）。<paramref name="mod"/> = null ⇒ **完全不走调制**（K0 原路径）。</summary>
+    public static RenderStats Render(Context ctx, string synth, int rate, bool whole, int chunkFrames, double gain,
+                                     SustainModulator? mod = null) {
+        var w = ctx.Window(rate);
         if (synth == "classic") return RenderClassic(ctx, w, rate, whole, chunkFrames);
         var kernel = Create(synth, ctx.CfgFor(rate), ctx.Opt.Seed,
                             whole ? w.Frames + 4 : Math.Max(4, chunkFrames + 4), w.SpScale, gain,
                             ctx.Opt.AmpConvention == "sqrt");
         try {
-            return RenderKernel(kernel, w, rate, whole, chunkFrames);
+            return RenderKernel(kernel, w, rate, whole, chunkFrames, mod);
         } finally {
             kernel.Dispose();
         }
+    }
+
+    /// <summary>`--sustain-mod on` 时按当前 ctx 造一个调制器（off ⇒ null）；供 CLI 单跑/断言路径用。</summary>
+    public static SustainModulator? ModulatorForCtx(Context ctx, SourceWindow w) {
+        var bw = BendWindow(w);
+        return ModulatorFor(ctx, w.Frames + 4, w.SustainStartOut, bw.From, bw.To);
+    }
+
+    /// <summary>用**指定配置**造调制器（K1 报告的"单分量分解"诊断用；BendCents=0）。</summary>
+    public static SustainModulator ModulatorForConfig(ModConfig cfg, int seed, int capacity, int sustainStart) {
+        var mod = new SustainModulator(cfg, seed) { SustainStartFrame = sustainStart };
+        mod.EnsureCapacity(capacity);
+        return mod;
     }
 
     /// <summary>把一列 PFrame 灌进核并整段渲染（供 R1/R2/R3 专项重验用）。</summary>
@@ -302,6 +349,18 @@ internal static class Harness {
             written += got;
         }
         return buf;
+    }
+
+    /// <summary>特征域预处理：把一列帧逐帧过调制器（`mod == null` 时**原样返回同一数组** ⇒ off 零调用）。
+    /// 只在专项重验路径上分配（流式热路径不经过这里）。</summary>
+    public static PFrame[] ModulateFrames(SustainModulator? mod, PFrame[] frames, double frameSec) {
+        if (mod == null) return frames;
+        var outFrames = new PFrame[frames.Length];
+        for (int i = 0; i < frames.Length; i++) {
+            var fr = frames[i];
+            outFrames[i] = mod.Modulate(fr, fr.FrameIndex, fr.FrameIndex * frameSec);
+        }
+        return outFrames;
     }
 
     /// <summary>[from, to) 区间内的 RMS（供专项重验用）。</summary>

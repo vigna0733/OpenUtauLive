@@ -2835,4 +2835,197 @@ dotnet run --project tools\OuLive.SynthSpike -c Release -- --voicebank testdata\
 - **挂账（发布方裁定 tasks/K0 §11 C1/C2；均不阻塞 K0 关闭；pulse 为对照核）**：**C1** = pulse 噪声锚点按**最近 bin** 取 |H|（`PulseKernel.cs:91`）在任意 f0 下有 0.15–0.19 dB 近似 ⇒ 真实 f0 下总 RMS 扫描残差 ~0.07 dB（§7.4 隔离口径 f0=44100/256 为门；**修复去向 = 频率插值**，偏差表 D28）；**C2** = R1 重叠脉冲自检**真实音源 ✗**（71 脉冲 / 23 对帧、集合不相同；合成音源 ✓），非整数周期抖动键的既有鲁棒性问题、**pulse 独有**（§12.1，偏差表 D29）。
 - **非阻塞项（给 K3）**：核 B θ 不取模的长流式精度漂移；A5 归一化 Jensen 近似（±6 dB 增益扰动实测 LsdNormalized 变化 = **1.4708 dB** 合成 / **0.8847 dB** 真实 —— R3b 把电平对齐后该近似的敏感性显形，K3 建议改显式归一化，见报告 §16.2 / §13.4）。
 
+---
+
+## V102 · K1 延音活气：特征域慢调制（`SustainModulator`，harmonic 核之上、**核内零改动**）
+
+**断言**：延音段的"冻帧死板"可以在**特征域预处理器**里改善 —— 对送进 harmonic 核的 `PFrame` 逐帧做
+**有界 OU 慢调制**（① 能量微漂 ±0.5 dB / ② f0 微抖 ±3 音分 / ③ 气声呼吸 ap ≤0.03（**首轮绝对加法实现**；裁4 后已改为**相对注入** `ap_out = ap_src·(1+m)+floor`，见下「V102·裁4」）/ ④ 谱包络 ≤0.3 dB，
+相关时间 τ=0.5 s，全部硬钳位、按 `(seed, frameIndex, stream)` 键控的确定性 OU），**核内部零改动**；
+且 `--sustain-mod off` 与 K0 逐位一致、`on` 逐位确定、分块==整段、Reset 可重渲（构造性质）。
+**只消费 harmonic 核输出**（K0 §11 C3；报告内不出现 pulse 列）。
+
+* 手段：`tools/OuLive.SynthSpike` 新增 `Modulator.cs`（`ModConfig` + `SustainModulator`）+ Harness/CLI/Report 扩展；
+  `engine/`、`shared/`、`plugin/` **未触碰**（`git diff 4cc585f` 只见白名单路径）。
+* 构建指纹：`构建=18:03:23+16:58:24`（exe sha256 `a4ce1bdf…` / OuLive.SynthSpike.dll `b3a62b6a…` / OuLive.Render.dll `5ee107a7…`）。
+* 报告：`artifacts/k1-compare.md`（合成音源）、`artifacts/k1real-compare.md`（真实音源，B3/B4/B5 单独成表）、
+  `artifacts/k1bend-compare.md`（`--bend-test 120`）、`artifacts/k1ab-audio.md` + `k1abreal-audio.md`（听感素材）；契约偏差表 **v7（D30–D38）** 在报告 §16。
+
+**重测轮（tasks/K1 §10 裁1–3 执行：只改量测口径代码，`Modulator.cs` 与三核/`Dsp.cs`/`Harness.cs` 计算路径零改动）**
+
+| # | 判据（裁定后） | 合成音源 | 真实音源 | 判定 |
+|---|---|---|---|---|
+| B1 | off = K0 基准 wav 逐位 | `39f281bd…` ✅ | `569220dd…` ✅ | ✅ / ✅ |
+| B2 | on 两次运行逐位 | `6e93f144…` ✅ | `dfc6d7cc…` ✅ | ✅ / ✅ |
+| B3 | 中位比 ∈[0.3,3]（÷ **音源全有声区典型帧间**） | **1.608** | **1.589** | ✅ / ✅ |
+| B3 | 最差帧 ≤ off 最差 ×1.2 | 0.51445 ≤ 0.70603 | 0.44230 > 0.31427（**1.689×**） | ✅ / **❌** |
+| B4 | 裁2 相对门（非起音事件 A∧B / 无周期串） | on 3/30ms vs off 1/20ms（hit 3 vs 2） | on 0 / off 0 | **❌** / ✅ |
+| B5 | 裁3 ① 构造（递推无常数项，`Modulator.cs:132`） | ✅ | ✅ | ✅ / ✅ |
+| B5 | 裁3 ② 5-seed「末端−中位」中位 ≤ 钳位/3 | ①−0.0201 ②0.1403 ③0.0000 ④−0.0145 | ①−0.0193 ②0.0947 ③0.0000 ④−0.0141 | ✅ / ✅ |
+
+裁1 新分母：**音源全有声区典型帧间 = 合成 0.09571 / 真实 0.09625**（旧分母 = 源循环区 0.00175 / 0.02697）；
+口径②（裁定书预期）= 合成 2.621 / 真实 1.766（与首轮同值）。口径③（调制域 sp）= 3.707 / 0.183。
+
+**未过项根因（单分量分解，报告 §5/§6.1）**：B3-real 最差门与 B4-synth 事件门**都由分量 ③ 气声呼吸单独复现** ——
+③ 单独打开时：real 最差/off = **1.694**（①②④ 均 ≈1.00）；synth ZCR 非起音事件 = **4 个**（①②④ 各 1 个 = off 基线）。
+预设 ③ 的 ap 加法是**绝对量** `0.02·(1+sin(2π·0.13t))`，而两音源延音 ap≈0.004–0.006 极干 ⇒ 注入后噪声路抬高约 **+7 dB**，
+放大了「K0 噪声路逐帧重随机」对这两个量的贡献。⇒ 按发布方 §10 判例属「相对门仍不过且根因在调制本身」，
+**本 agent 未改判据数值、未改调制参数（硬约束）**，如实记录待发布方裁定（可选出路：按源 ap 归一 ③ 的加法量 / 对最差帧用稳健分位 / 维持现状）。
+
+**其余（重测轮核/调制路径未变，与首轮同值）**：B6 分块==整段、Reset 均 ✅；B7 RTF 合成 **0.0645** / 真实 **0.0495**（≤0.15 ✅）；
+B8 显式归一化 ±6 dB 变化 合成 **0.0268** / 真实 **0.0034** dB（<0.05 ✅）；B10 总电平 ap 扫描 合成 **0.0033** / 真实 **0.0059** dB（✅）、
+噪声/周期比 ≤1 dB、A4 不劣于 off；`--bend-test` 公式误差 2.7E−13 音分；B11 听感素材就位待所有者。
+
+**命令**：
+
+```powershell
+powershell -NoProfile -File scripts\build.ps1
+powershell -NoProfile -File scripts\verify-abi.ps1
+dotnet run --project engine\OuLive.Engine -c Release --no-build -- --selftest artifacts\selftest.wav
+powershell -NoProfile -File scripts\cross-lang-check.ps1
+
+dotnet run --project tools\OuLive.SynthSpike -c Release --no-build -- --voicebank testdata\synth-voicebank --lyric a --synth harmonic --sustain-mod on --k1-report --art-prefix k1
+dotnet run --project tools\OuLive.SynthSpike -c Release --no-build -- --lyric-file artifacts\k0-lyric-a.txt --synth harmonic --sustain-mod on --k1-report --art-prefix k1real
+dotnet run --project tools\OuLive.SynthSpike -c Release --no-build -- --voicebank testdata\synth-voicebank --lyric a --synth harmonic --sustain-mod on --bend-test 120 --k1-report --art-prefix k1bend
+dotnet run --project tools\OuLive.SynthSpike -c Release --no-build -- --voicebank testdata\synth-voicebank --lyric a --synth harmonic --sustain-mod off --out artifacts\k1-harmonic-off-44k.wav   # B1：与 k0-harmonic-44k.wav 比 sha256
+dotnet run --project tools\OuLive.SynthSpike -c Release --no-build -- --voicebank testdata\synth-voicebank --lyric a --synth harmonic --sustain-mod on --assert-equal chunk,whole   # 退出码 0
+dotnet run --project tools\OuLive.SynthSpike -c Release --no-build -- --voicebank testdata\synth-voicebank --lyric a --synth harmonic --sustain-mod on --assert-reset
+dotnet run --project tools\OuLive.SynthSpike -c Release --no-build -- --voicebank testdata\synth-voicebank --lyric a --art-prefix k1ab --k1-ab
+```
+
+**结论（重测轮）**：裁1 中位带两音源 ✅、裁3 双道判据两音源 ✅；**裁1 最差帧相对门（真实）与裁2 非起音事件门（合成）
+各有一条不过，根因都定位到预设分量 ③（气声呼吸）**，属「根因在调制本身」的候选真失败 —— 依任务书 §7 / docs/11 纪律
+**停在此处如实上报，等发布方裁定**（未改判据数值、未改调制参数）。
+
+### V102·裁4（tasks/K1 §12）—— ③ 气声呼吸改**相对注入**（首次授权改调制核参数/实现）
+
+**发布方认定**：两条相对门不过的根因**单一且可单分量复现**（③ 单独打开 = real 最差 1.694× + synth ZCR 事件 4 个）；
+预设 ③ 把 ap 写成**绝对加法**（`0.02·(1+sin(2π·0.13t))+0.01 游走`），在 ap≈0.004 的干净音源上 = 注入 5–8 倍源自身呼吸量、
+噪声路 +7 dB ⇒ **发布方预设档的量纲错误**（与 K0 **D1** 同族：绝对量冒充相对量），非编码缺陷、非调制概念失败。
+原 §1 预设表**废止**（偏差表 **D39**）。
+
+**改动（白名单：`Modulator.cs` 仅 ③）**：
+`ap_out = ap_src·(1 + m(t)) + floor(t)`，`m ∈ [−0.35, +0.5]`（OU 慢过程，**非对称硬钳位**）、
+`floor ∈ [0, 0.004]`（同 OU 族，硬钳位）；参数全进 `ModConfig`（`BreathRelUp/Down/Sigma`、`BreathFloorMax/Sigma`，无裸魔数）；
+量纲依据注释引用 docs/10 §4.7 与 K0 D1。①②④ 与调制框架、Harness/Program/三核/Dsp **零改动**；
+`--sustain-mod off` 锚不受影响（off 仍走零代码路径）。
+
+**裁4 重验 + 终审修复轮重打指纹（build=18:33:34，exe `a4ce1bdf…` / SynthSpike.dll `910aa3b9…` / Render.dll `5ee107a7…`）**：
+
+| # | 判据 | 合成音源 | 真实音源 | 判定 |
+|---|---|---|---|---|
+| B1 | off = K0 基准 wav 逐位 | `39f281bd…` ✅ | `569220dd…` ✅ | ✅ / ✅ |
+| B2 | on 两次运行逐位 | `9105733f…` ✅ | `59aa7709…` ✅ | ✅ / ✅ |
+| B3 | 中位比 ∈[0.3,3] | **0.761** | **0.935** | ✅ / ✅ |
+| B3 | 最差帧 ≤ off 最差 ×1.2 | 0.53914 ≤ 0.70603（0.916×） | 0.28403 ≤ 0.31427（**1.085×**） | ✅ / ✅ |
+| B4 | 裁2 相对门（非起音事件） | on 1/20ms vs off 1/20ms | on 0 / off 0 | ✅ / ✅ |
+| B5 | 裁3 ① 构造（递推无常数项，`Modulator.cs:147`）+ ② 5-seed 中位 | ✅ | ✅ | ✅ / ✅ |
+| B6 | 分块==整段 / Reset | 相等 ✅ / ✅ | 相等 ✅ / ✅ | ✅ / ✅ |
+| B7 | RTF（30 s 流式 on，**计时量**） | 0.0575 | 0.0437 | ✅ / ✅ |
+| B8 | 显式归一化 ±6 dB 变化 | 0.0166 dB | 0.0025 dB | ✅ / ✅ |
+| B10 | 总电平 ap 扫描变化（**全部行取 max**）/ 噪声·周期比最大偏差（**全部行取 max，含 ap=0**）/ A4 | **0.0043** dB / **0.31** dB / 不劣于 off | **0.0079** dB / **0.60** dB / 不劣于 off | ✅ / ✅ |
+| B11 | 成对听感素材（off/on 各 4 s） | `k1ab-{off,on}.wav` | `k1abreal-{off,on}.wav` | 待所有者 |
+
+**数值口径脚注（终审修复轮 F4 同步）**：
+* **B7 是计时量**：RTF 为挂钟时间测量，逐次运行有波动 ⇒ 本表填**交付轮**报告实测值（合成 `k1-compare.md` §9 = 0.0575、真实 `k1real-compare.md` §9 = 0.0437；bend 轮 `k1bend-compare.md` §9 = 0.0556）。
+  同机多轮实测区间：合成 0.0521–0.0575、真实 0.0432–0.0496、bend 0.0548–0.0556 —— 终审复核样本（合成 0.0540）亦落在该区间内，全部 ≤0.15 ✅。
+  数字以**报告**为准（本表与报告 §9 逐项对齐）；RTF 不参与任何回归锚。
+* **B10 三列均为「全部行取 max」**：总电平扫描 off/on 两行 = 合成 **0.0043**/0.0019、真实 **0.0059**/0.0079 dB（报告 §12 表）；
+  噪声/周期比最大偏差 = 合成 **0.31**/真实 **0.60** dB（= `ap=0` 行的 `|偏差|`，即旧汇总 `Where(r => r.Ap > 0)` 漏报的那一行；旧写法**已废止**，历史值见下「修复前后对照」表）。
+* **B8 在 `--bend-test 120` 场景**：`k1bend-compare.md` §10 = **0.1616 dB ❌（超 0.05 门）**；其含义（bend 改变输出谱内容 ⇒ 敏感度变大属预期还是异常）**待解释**，本表不做结论。
+
+**③ 单分量复现对照（证明根因闭合，报告 §5）**：合成 ③ 最差/off 1.030→**1.001**、ZCR 非起音事件 4→**2**；
+真实 ③ 最差/off 1.694→**1.084**、ZCR 非起音事件 2→**0**；全量 on 最差比 真实 1.689→**1.085**、合成 ZCR 事件 3→**1**（= off）。
+两条相对门在**两音源上全部通过**，且未做任何判据让步（未调小 depth、未改判据、未换分位数）。
+
+**结论（裁4）**：相对注入有效，B3/B4 两音源全过；B10 锚定（总电平 ≤0.05 dB、噪声/周期比 ≤1 dB、A4 不劣于 off）在**新 ③**下重跑通过；
+off 锚 `39f281bd…`/`569220dd…` **逐位不变**，on sha 变化属预期（③ 参数已变）。偏差表 **v9（含 D39 + D40–D42）** 见报告 §16。
+
+### V102·终审修复轮（F1–F4：判定条件化 / 汇总修正 / 对照行修复 / 数字同步）
+
+**背景**：终审判定「调制器本体与全部相对门数字通过」，但报告代码有 4 处「判定写死 / 对照作假」；本轮只修这 4 处，
+**不改调制器参数语义**（唯一位移 = `Modulator.cs` 的 `0.99` 裸魔数迁入 `ModConfig.ApHardCeiling`，值不变、行为逐位不变）。
+
+| # | 缺陷 | 修复（代码位置） | 验证 |
+|---|---|---|---|
+| F1 | B8 判据列写死 `< 0.05 ✅`（无条件）⇒ bend 报告 0.1616 也被标 ✅ | `ReportK1.cs` B8 段：判定改为 `b8ExplicitMax < 0.05 ? ✅ : ❌`（数字与判定同一变量）；bend 场景加「**待解释**」说明段 | `k1bend-compare.md` §10 = 0.1616 **❌**；`k1`/`k1real` B8 仍 0.0166 / 0.0025 ✅ |
+| F2 | 汇总 `Where(r => r.Ap > 0)` 排除 ap=0 行（漏报 0.31/0.60）；ap=0 行判据写死 ✅；`≤0.05 ✅`/`≤1 ✅`/`不劣于 off` 写死 | `ReportK1.cs` §6.1 汇总与 §12 行判据：全部改为**对全部行取 max**，`totOk`/`nhOk`/`a4Ok` 条件化，行判据与汇总共用同一门 `NhDiffLimit` | 汇总数字 = 0.31（合成）/ 0.60（真实）；见报告 §6.1、§12 与偏差表 D41 |
+| F3 | **对照行作假**：`TotalLevelScan` 的 off 行（`amount=0`）仍把调制器传进内核 ⇒ off/on 两行**逐位相同** | `ReportK1.cs` `TotalLevelScan`：`amount=0` 或 `mod==null` ⇒ 一律传 **null**（对齐 D30）；报告内新增**对照行自检** | off/on 两行不再逐位相同 ✅；**旁证**：修复后 off 行总 RMS 三列与 `k0-compare.md`/`k0real-compare.md` §7.4 harmonic 行**逐位相同**（0.15039/0.15037/0.15032；0.16594/0.16598/0.16587）⇒ 对照行确为 K0 原路径。见偏差表 D42 |
+| F4 | 本表 B7/B10 数字手工错（B7 0.0521；B10 噪声列 0.21/0.28） | 本文件：B7 → 0.0575 / 0.0437（交付轮实测；+计时量脚注与多轮区间）；B10 噪声列 → **0.31 / 0.60**、总电平列 → 0.0043 / 0.0079（全部行 max），删除「≤0.28」表述 | 与 `k1-compare.md`/`k1real-compare.md`/`k1bend-compare.md` 逐项对齐 |
+
+**修复前后 · B10 程序行级数字对照**（行级值取自 `TotalLevelScan`/`NoiseHarmonicScan` 的行）：
+
+| 项 | 修复前（上一版报告，历史存档） | 修复后（本轮交付） |
+|---|---|---|
+| 总电平扫描 off 行 vs on 行 | **逐位相同** ❌（`k1-compare.md:354–355` / `k1real-compare.md:354–355`） | **不再逐位相同** ✅ |
+| 总电平扫描 off 行 总 RMS 变化 | 合成 0.0019 / 真实 0.0079 dB（= on 行同值） | off **0.0043** / on **0.0019**（合成）、off **0.0059** / on **0.0079**（真实）dB |
+| 噪声比汇总 | 合成 0.21 / 真实 0.28 dB（排除 ap=0 行的旧汇总，历史存档） | **0.31**（合成）/ **0.60**（真实）dB（全部行 max） |
+| 噪声比 ap=0 行 | 偏差已印出（0.31/0.60）但汇总漏报；判据写死 ✅ | 偏差 **0.31** / **0.60** dB ⇒ 条件化判定 ✅（与汇总同一门） |
+
+**锚不变（F1–F4 不改音频路径）**：off 双锚 wav `39f281bd…`（合成）/ `569220dd…`（真实）逐位不变；
+B1/B2 合成 olcen sha 基线（B2 on 合成 `9105733f…`、真实 `59aa7709…`）不变；B6 分块==整段 sha 同 B2 on。
+偏差表 **v9（D30–D42，只加不改）** 见 `artifacts/k1-compare.md` §16。
+
+---
+
+## V104 · K1c 噪声路连续化：核 B 噪声激励改「绝对采样位置逐样本键控」（首次授权改核）+ 仪器口径轮（裁5/裁6a/裁7/裁8）
+
+**断言**：核 B（HarmonicKernel）的噪声路可以由「每帧换 seed 批量造样本」改为
+`noise(s) = G(σ_frame(t) · hash(seed, s))`（s = 绝对采样位置、hash = 逐样本独立取值的确定性 PRNG），
+σ 物理标定契约（`ap/(1−ap)·周期功率`）不变；改动只落在噪声生成路径。
+（编号接 V103「爬梯历史」；**V103 未入库**，编号按 `tasks/K1c-噪声路连续化.md` §5 指定留用。）
+
+**手段**：`tools/OuLive.SynthSpike`（`HarmonicKernel.cs` 噪声分支 + `Dsp.cs` 新增 `AddNoisePositionKeyed`；
+新增 `--k1c-continuity` / `--k1c-probe`；`--k1-ladder` 改输出 `k1c-ladder.md`；
+`NoiseHarmonicScan` 理论列取 **RMS 测量窗**（D49）→ **逐帧功率域平均**（D52）→ **文档化流水线闭式模型**（D54：
+逐帧 σ² 契约 + Hann-OLA 权重 + 共享激励相干叠加 `|Σ_f w_f σ_f|²` 的期望）、
+**实测列改 8-seed 功率平均 + seed 集固定常量**（D51/D52））。
+`engine/`、`shared/`、`plugin/`、`docs/10`、`Modulator.cs`、判据数值、`--k1-ladder` 档位 **零改动**。
+
+**实测（裁8 构建 = `20:58:08+16:58:24`，`OuLive.SynthSpike.dll = 29dabc2a…` / `OuLive.Render.dll = 5ee107a7…`；合成 `testdata/synth-voicebank` / 真实 `重音テト単独音`）**
+
+| 项 | 合成音源 | 真实音源 | 判定 |
+|---|---|---|---|
+| C1 旧断言全家（A1/A2/A3 / A5 / A6 / p50 / ap 扫描） | 全绿（A5 0.80 dB、A6 0.9997、p50 −0.05 dB、B10 总电平 0.0487 dB） | 全绿（A5 0.45 dB、A6 0.9994、p50 −1.69 dB、B10 总电平 0.0339 dB） | ✅ / ✅ |
+| C2 噪声流连续性（帧界/随机 \|Δ\| p95 比） | 1.0151（≤1.2） | 1.1659（≤1.2） | ✅ / ✅（**降级为回归哨兵**：判别力缺失、改动前后均过，不作有效性证据） |
+| **C3 爬梯 d8 B10 噪声比（裁8 闭式理论列）** | **0.19 dB** | **0.27 dB** | ✅ / ✅（**C3 ≤1.5 达标**；B10 ≤1 ✅） |
+| C4 A5 归一化谱差 | 0.80 dB | 0.45 dB | ✅ / ✅ |
+| C5 成对素材 d0.6/d4/d8 | `k1abL-c*` | `k1abrealL-c*` | ✅ 待所有者听感（**音频零重渲**：全部 sha 逐位不变） |
+| C6 回归四连 | build/abi/selftest/crosslang 全 0 | 同 | ✅ |
+
+**基线轮替**：旧 off 锚 `39f281bd…`/`569220dd…`、旧 on 锚 `9105733f…`/`59aa7709…` 及全部 K1 爬梯素材 sha
+**转历史存档**；新锚 `0ee8d1c0…`/`249a521e…`（off wav）、`b2159cc8…`/`97d2e8f9…`（off 样本）、
+`1de29ce4…`/`73d0278a…`（on d0.6 样本）见 `artifacts/k1c-compare.md` §3。
+
+**结论（docs/11 §2 纪律：不发布无法证明有效的改动，并记录死因）**：
+
+1. 改动按契约落地，核内改动严格限定在噪声生成路径（2 文件），σ 契约不变。
+2. **路线 A 在本核上是「同一白噪声过程的重新键控」**：原实现的激励本就是绝对采样位置的纯函数
+   （K0 D3/D15/D20/D22 已记载）⇒ 统计等价（d8 B10 噪声比 5.92→5.78 dB）。**任务书 §1.1「逐帧重随机」前提是发布方误诊**（D50）。
+3. **路线 A 保留（裁5#2）**，收益 = 显式化隐式约定 + 消除 `frameIndex+1` 巧合依赖 + 与 `docs/10` §4.1 一致；
+   它**不产生伪影消除收益**——d8 听感残差的真正来源是深调制下 ③ 相对注入把噪声本底抬到可闻（**归所有者听感裁定**）。
+4. **未做任何判据让步**（未调小 σ、未改判据数值、未动 `PFrame` 契约、未改调制器）。
+5. **C3 达标落章（裁8#4）**：① 裁7 基线（理论列 = 逐帧功率域 D52）d8 多 seed |Δ| = 合成 0.58 / 真实 1.03 dB（均 ≤1.5）；
+   ② **裁8 闭式理论列**（含共享激励 Hann-OLA 相干叠加）d8 多 seed |Δ| = **合成 0.19 / 真实 0.27 dB**
+   —— d1→d8 全档 合成 0.14/0.14/0.15/0.19、真实 0.05/0.06/0.16/0.27 dB，**均 ≤0.5**。
+   ⇒ **C3 门（d8 ≤1.5）达标 ✅**；**B10 扫描门（全部行 ≤1）✅**（真实 d8 由贴线 0.99 → 0.27）。
+6. **测法口径分工（裁6a/D51）**：**多 seed 平均 = 契约验证**（C3 门判据）；**单 seed = 交付实现的个体记录**（不做门）；
+   逐 seed Δ 如实保留为「单次噪声实现的随机性」记录；**seed 集固定为代码常量** `base+s·7919（s∈[0,8)）`（裁7/D52）。
+7. **理论列演进与封刀（D53/D54）**：
+   * D52（逐帧功率域）在本核上与 D49「均值 ap」列**代数恒等**（核谐波功率 `HarmPower_f ∝ (1−ap_f)` ⇒ Jensen 间隙恒零）——
+     **发布方「ap-Jensen」拟设被代数否定**（D53）；
+   * **D54**：主理论列改**文档化流水线的闭式模型**（逐帧 σ² 契约 + Hann-OLA 重叠权重 + 共享激励相干叠加 `|Σ_f w_f σ_f|²` 的期望），
+     从 `docs/10` §4.2 + K0 契约**独立推导、不读运行时状态**；它把真正的**幅度域 Jensen 间隙**显式建进理论列。
+     残差残余 ≤0.27 dB（8-seed 抽样涨落 + ①/④ 逐帧滤波器微变的高阶项）。**按裁8#3 封刀：理论列闭式形态自此冻结，不再迭代仪器**。
+8. **d8 用户听感残差移交裁6（听感线）**：归因最终版 —— 非帧缝合（D50）、非 Jensen 口径（D53）、非核违约，
+   而是**深度 8 的呼吸注入把噪声本底抬到可闻 + OLA 相干构造的谱运动**；处置**不改核/门**，改**听感裁定**
+   （所有者在 c-素材 d0.6/4/8 选「可闻活气 vs 伪影成本」的最终档）。
+
+**教训（进 K2 任务书）**：**引入时变参数调制的每一个既有「均值型」量测都要重审凸变换/相干语义**——
+① 「对什么取平均、在哪一域（功率/幅度/dB）平均、逐帧权重是什么、相邻帧是否共享随机量（相干）」必须先写清；
+② 理论列必须与**实测窗/实测域同构**，且**把已知的相干/重叠结构显式建进去**（D54）；K1 落地时对延音段的全部均值型指标
+做一次 **Jensen/相干影响面审查**（清单见 `artifacts/k1c-compare.md` §14/§16）。
+
+**命令**：见 `artifacts/k1c-compare.md` §4.0 与 §15.1。**偏差表 v14（D46–D54，只加不改）** 见 `artifacts/k1c-compare.md` §7 与 `artifacts/k1c-ladder.md` §7。
+
 

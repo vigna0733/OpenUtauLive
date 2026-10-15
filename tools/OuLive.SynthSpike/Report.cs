@@ -749,7 +749,7 @@ internal static class Report {
         return (st, new object());
     }
 
-    static NoteSpec CloneSpec(NoteSpec s, double ms) => new() {
+    internal static NoteSpec CloneSpec(NoteSpec s, double ms) => new() {
         Tone = s.Tone, Velocity = s.Velocity, LengthMs = ms, OffsetMs = s.OffsetMs, EndMs = s.EndMs,
         ConsonantMs = s.ConsonantMs, PreutteranceMs = s.PreutteranceMs, PrerollFrames = s.PrerollFrames,
         OneShot = s.OneShot, UseLoop = s.UseLoop, LoopFadeFrames = s.LoopFadeFrames,
@@ -834,6 +834,16 @@ internal static class Report {
         if (hits.All(h => h <= 5)) return "仅起音 ✓";
         return IsPeriodic(hits) ? "等间距 ⚠" : "非周期";
     }
+
+    // ---- K1 报告复用（ReportK1）的公开包装：逻辑与 K0 报告**同一份代码**，避免两套判语
+    internal static bool IsPeriodicPublic(int[] hits) => IsPeriodic(hits);
+    internal static string PositionsPublic(int[] hits) => Positions(hits);
+    internal static string SeriesVerdictPublic(int[] hits) => SeriesVerdict(hits);
+    internal static string SummarizePeriodicityPublic(string output) => SummarizePeriodicity(output);
+    internal static string SummarizeNotesPublic(string output) => SummarizeNotes(output);
+    /// <summary>非起音（>50 ms）的 ZCR 尖峰位置串（B4 判据用）。</summary>
+    internal static string NonAttackZcrPublic(int[] hits) =>
+        Positions(hits.Where(h => h > 5).ToArray());
 
     static bool AttackOnly(int[] hits) => hits.Length == 0 || hits.All(h => h <= 5);
 

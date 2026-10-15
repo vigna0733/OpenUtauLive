@@ -34,6 +34,25 @@ public static class Metrics {
         return n > 0 ? sum / n : 0;
     }
 
+    /// <summary>
+    /// **音源全有声区典型帧间**（裁1 的新分母）：源分析里所有「相邻两帧都浊音（f0 &gt; <paramref name="f0Floor"/>）」
+    /// 的相邻帧谱距离均值。与 <see cref="MeanAdjacentDistance"/>（只取循环区）不同，它覆盖**源片段的全有声区**
+    /// —— 循环区由构造给出逐位相同的帧（合成音源的解析地板）⇒ 旧分母退化；全有声区把起音/过渡也计入，
+    /// 不再退化为分析器地板（裁定理由见 tasks/K1 §10 裁1）。
+    /// </summary>
+    public static double MeanAdjacentDistanceVoiced(double[] sp, int spSize, double[] f0, double f0Floor, int from, int to) {
+        from = Math.Max(1, from);
+        to = Math.Min(to, Math.Min(sp.Length / spSize, f0.Length));
+        double sum = 0;
+        int n = 0;
+        for (int i = from; i < to; i++) {
+            if (!(f0[i] > f0Floor) || !(f0[i - 1] > f0Floor)) continue;
+            sum += SpectralDistance(sp, spSize, i - 1, i);
+            n++;
+        }
+        return n > 0 ? sum / n : 0;
+    }
+
     /// <summary>逐帧 RMS（窗 = hop，与渲染帧网格对齐）。</summary>
     public static double[] FrameRms(ReadOnlySpan<float> x, int hop, int frames) {
         var rms = new double[frames];
@@ -86,6 +105,9 @@ public static class Metrics {
         public double EnvDb;
         public double Lsd;
         public double LsdNormalized;
+        /// <summary>**B8 显式归一化**：逐帧先扣掉该帧自己的能量加权 mean dB、再求加权 RMS，然后跨帧取均值
+        /// （替代 Jensen 近似 <c>√(Lsd² − mean²)</c>；K3 集成前提，K0 §16.2 建议）。</summary>
+        public double LsdExplicitNormalized;
         public double F0Cents;
         public int Frames;
         public int VoicedA, VoicedB;
@@ -135,8 +157,8 @@ public static class Metrics {
         result.Correlation = bestCorr;
         result.BestLagFrames = bestLag;
 
-        double levelSum = 0, envSum = 0, f0Sum = 0, lsdSum = 0, meanSum = 0;
-        int levelFrames = 0, envFrames = 0, f0Frames = 0, lsdFrames = 0, meanFrames = 0;
+        double levelSum = 0, envSum = 0, f0Sum = 0, lsdSum = 0, meanSum = 0, lsdExplicitSum = 0;
+        int levelFrames = 0, envFrames = 0, f0Frames = 0, lsdFrames = 0, meanFrames = 0, lsdExplicitFrames = 0;
         var bandW = new double[3];
         var bandNum = new double[3];
         var bandMean = new double[3];
@@ -173,6 +195,10 @@ public static class Metrics {
                 meanSum += wMean / wSum;
                 lsdFrames++;
                 meanFrames++;
+                // **B8 显式归一化**：逐帧扣掉该帧 mean 后再求 RMS（与 Jensen 近似的差别就在"逐帧"二字）
+                double frameMean = wMean / wSum;
+                lsdExplicitSum += Math.Sqrt(Math.Max(0, wNum / wSum - frameMean * frameMean));
+                lsdExplicitFrames++;
             }
         }
 
@@ -189,6 +215,7 @@ public static class Metrics {
         result.Lsd = lsdFrames > 0 ? lsdSum / lsdFrames : double.NaN;
         double spectralMean = meanFrames > 0 ? meanSum / meanFrames : 0;
         result.LsdNormalized = Math.Sqrt(Math.Max(0, result.Lsd * result.Lsd - spectralMean * spectralMean));
+        result.LsdExplicitNormalized = lsdExplicitFrames > 0 ? lsdExplicitSum / lsdExplicitFrames : double.NaN;
         result.F0Cents = f0Frames > 0 ? f0Sum / f0Frames : 0;
         result.Frames = lsdFrames;
         double total = bandW.Sum();
@@ -200,6 +227,32 @@ public static class Metrics {
             result.BandShare[band] = total > 0 ? bandW[band] / total * 100 : 0;
         }
         return result;
+    }
+
+    /// <summary>
+    /// **B3 死板度**：逐帧谱步进的统计（mean / median / max），与 K0 报告 §11 **同式** ——
+    /// 相邻帧的 L2 归一化幅度谱距离 <see cref="SpectralDistance"/>，帧网格 10 ms。
+    /// K0 §11 用的是 [from,to) 上的**均值**；B3 要的"中位"与"最差帧"由本函数同时给出（同一公式，同一帧区间）。
+    /// </summary>
+    public static (double Mean, double Median, double Max, int MaxFrame, int Frames, double[] Steps)
+            AdjacentStepStats(double[] sp, int spSize, int from, int to) {
+        from = Math.Max(1, from);
+        to = Math.Min(to, sp.Length / spSize);
+        int n = Math.Max(0, to - from);
+        var steps = new double[n];
+        double sum = 0, max = 0;
+        int maxFrame = -1;
+        for (int i = 0; i < n; i++) {
+            int f = from + i;
+            double d = SpectralDistance(sp, spSize, f - 1, f);
+            steps[i] = d;
+            sum += d;
+            if (d > max) { max = d; maxFrame = f; }
+        }
+        var sorted = (double[])steps.Clone();
+        Array.Sort(sorted);
+        double median = n > 0 ? (n % 2 == 1 ? sorted[n / 2] : 0.5 * (sorted[n / 2 - 1] + sorted[n / 2])) : 0;
+        return (n > 0 ? sum / n : 0, median, max, maxFrame, n, steps);
     }
 
     /// <summary>延音段特征变化度基线（报告 §11）：输出延音段的逐帧谱步进 ÷ 源循环区典型帧间。</summary>

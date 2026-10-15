@@ -144,6 +144,29 @@ internal sealed class OlaSegment {
         for (int i = 0; i < count; i++) Exc[offset + i] += (rng.NextDouble() * 2 - 1) * scale;
     }
 
+    /// <summary>
+    /// **K1c 契约**：按**绝对采样位置**逐样本键控的确定性白噪声 ——
+    /// <c>noise(s) = G(σ_frame(t) · hash(seedGroup, s))</c>，<c>s</c> = 绝对采样位置、
+    /// <c>hash</c> = 逐样本独立取值的确定性 PRNG（<see cref="Hash.Unit(ulong,long)"/>，SplitMix64 风格）。
+    ///
+    /// 与旧 <see cref="AddNoise"/>（"每帧换 seed 批量造 1 个 hop 的样本"）的区别：
+    ///   · 旧实现**看起来**是逐帧批量：每次进入一帧都 <c>new SplitMix64(Hash.Mix(seed, frameNumber))</c>
+    ///     再造 count 个样本 —— 靠"窗后半用下一帧的流、偏移相同"两条**隐式**约定才让重叠窗看到同一批样本；
+    ///   · 本实现把它变成**显式的绝对位置纯函数**：同一位置 s 在任何帧、任何分块、任何 Reset 之后取值恒等
+    ///     （<c>Hash.Unit</c> 只吃 (seed, s)），帧界处不再有"新 seed 随机跳变"这一**形**；
+    ///   · 逐样本独立（白噪声的构造性定义），s 与 s+1 无关 —— 是"白"而不是"缝"。
+    /// 系数 <paramref name="scale"/> 仍由核逐帧按 <c>σ²=ap/(1−ap)·周期功率·N/Σ|H|²</c> 物理标定（契约不变），
+    /// 相邻帧在 Hann 重叠窗里对 σ 做插值（σ 的帧界过渡，任务书 §3 允许）。
+    /// </summary>
+    /// <param name="positionAtOffset">激励窗 <paramref name="offset"/> 处对应的**绝对采样位置**。</param>
+    public void AddNoisePositionKeyed(double scale, int offset, int count, ulong seed, long positionAtOffset) {
+        if (scale == 0) return;
+        for (int i = 0; i < count; i++) {
+            long s = positionAtOffset + i;
+            Exc[offset + i] += (Hash.Unit(seed, s) * 2 - 1) * scale;
+        }
+    }
+
     /// <summary>单样本脉冲（脉冲串用；<paramref name="amp"/> = 该脉冲的物理幅度）。</summary>
     public void AddPulse(int offset, double amp = 1.0) {
         if (offset >= 0 && offset < W) Exc[offset] += amp;

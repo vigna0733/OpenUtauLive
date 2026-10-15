@@ -136,8 +136,12 @@ public sealed class HarmonicKernel : SynthKernel {
             double sigma2 = a / (1 - a) * harmPower * FftSize / Math.Max(1e-30, filtEnergy);
             double scale = Math.Sqrt(3.0 * sigma2);
             Array.Clear(Ola.Exc);
-            Ola.AddNoise(scale, 0, Hop, Seed, frameIndex);
-            Ola.AddNoise(scale, Hop, Hop, Seed, frameIndex + 1);
+            // **K1c 连续噪声流**：激励按**绝对采样位置**逐样本键控（不再是"每帧换 seed 批量造"）。
+            // 窗覆盖绝对位置 [pos, pos+2*hop)：前半（属于本帧）位置 pos..pos+hop-1，
+            // 后半（属于下一帧）位置 pos+hop..pos+2*hop-1 —— 两半都用**位置的纯函数**取值，
+            // 于是相邻帧的重叠窗看到的必然是同一批样本（D3/Σ(Hann)=1 的构造性质保持不变）。
+            Ola.AddNoisePositionKeyed(scale, 0, Hop, Seed, pos);
+            Ola.AddNoisePositionKeyed(scale, Hop, Hop, Seed, pos + Hop);
             Ola.AddTo(this, pos);
         }
 

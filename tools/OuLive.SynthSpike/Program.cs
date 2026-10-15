@@ -21,11 +21,47 @@ internal sealed class Options {
     public string Out = "";
     public ulong Seed = Program.DefaultSeed;
     public bool Report;
+    public bool K1Stats;
     public bool Help;
     /// <summary>报告产物前缀（默认 k0；两套音源分开跑时避免 wav 互相覆盖）。</summary>
     public string ArtPrefix = "k0";
     /// <summary>幅度口径：sqrt（默认，物理自洽：|H|=√sp、谐波幅度=√(2·带内功率)）| sum（任务书字面）。</summary>
     public string AmpConvention = "sqrt";
+
+    // ---------------- K1（任务书 tasks/K1-延音活气.md §3.1）
+    /// <summary>`--sustain-mod {off,on}`：off = 调制器**零代码路径**（K0 逐位锚）。</summary>
+    public string SustainMod = "off";
+    /// <summary>`--mod-depth <0..1>`：预设调制集合的统一缩放（1.0 = 任务书 §1 表数值）。</summary>
+    public double ModDepth = 0.6;
+    /// <summary>`--mod-seed <n>`：调制 RNG 基种子（与核 RNG 分离）。</summary>
+    public ulong ModSeed = 0x4B31;
+    /// <summary>`--mod-jitter-cents`：f0 微抖钳位（音分）。</summary>
+    public double ModJitterCents = 3.0;
+    /// <summary>`--level-delta-max`：能量微漂钳位（dB）。</summary>
+    public double LevelDeltaMaxDb = 0.5;
+    /// <summary>`--bend-test <cents>`：延音中段注入恒定弯音（V96 口径；不传 = 关）。</summary>
+    public double? BendTest;
+    /// <summary>`--k1-report`：跑 B1–B10 并写 artifacts\k1-compare.md。</summary>
+    public bool K1Report;
+    /// <summary>`--k1-ab`：生成 B11 听感 AB 成对 wav（off/on 各 4 s）。</summary>
+    public bool K1Ab;
+    /// <summary>`--k1-ab-ms`：B11 素材长度（默认 4000 ms）。</summary>
+    public double K1AbMs = 4000;
+    /// <summary>`--k1-ladder`（B12 爬梯轮）：深度扫描 + 成对素材 + 逐档客观数字，写 artifacts\k1-ladder.md。</summary>
+    public bool K1Ladder;
+    /// <summary>`--k1-ladder-alt-voicebank`：爬梯报告里一并测量的第二音源目录（不传 = 只测当前音源）。</summary>
+    public string? K1LadderAltVoicebank;
+    /// <summary>`--k1-ladder-alt-lyric`：第二音源的别名。</summary>
+    public string? K1LadderAltLyric;
+    /// <summary>`--k1-ladder-alt-lyric-file`：第二音源的别名文件（UTF-8，避开控制台编码）。</summary>
+    public string? K1LadderAltLyricFile;
+    /// <summary>临时：K1c 探测。</summary>
+    public bool K1cProbe;
+    /// <summary>`--k1c-continuity`：K1c 噪声流连续性自检（C2 新仪器）。</summary>
+    public bool K1cContinuity;
+
+    /// <summary>浅拷贝（爬梯轮用它为第二音源造一份独立的参数快照，不改动全局 <see cref="Program.Opt"/>）。</summary>
+    internal Options Clone() => (Options)MemberwiseClone();
 }
 
 /// <summary>
@@ -73,12 +109,20 @@ public static class Program {
         PrintContext(ctx);
 
         if (_opt.Report) return Report.Run(ctx);
+        if (_opt.K1Report) return ReportK1.Run(ctx);
+        if (_opt.K1Ab) return ReportK1.Ab(ctx);
+        if (_opt.K1Ladder) return ReportK1.Ladder(ctx, root);
+        if (_opt.K1Stats) return ReportK1.Probe(ctx);
+        if (_opt.K1cProbe) return ReportK1.ProbeK1c(ctx);
+        if (_opt.K1cContinuity) return ReportK1.Continuity(ctx);
         return SingleRun(ctx);
     }
 
     /// <summary>音源目录解析（--voicebank &gt; OULIVE_VOICEBANK &gt; 项目自带合成音源，含 R-30 护栏）。</summary>
-    static string ResolveVoicebankDir(string root) {
-        if (!string.IsNullOrEmpty(_opt.Voicebank)) return _opt.Voicebank;
+    static string ResolveVoicebankDir(string root) => ResolveVoicebankDir(root, _opt);
+
+    internal static string ResolveVoicebankDir(string root, Options opt) {
+        if (!string.IsNullOrEmpty(opt.Voicebank)) return opt.Voicebank;
         string? env = Environment.GetEnvironmentVariable("OULIVE_VOICEBANK");
         if (!string.IsNullOrEmpty(env)) return env;
         string dir = Path.Combine(root, "testdata", "synth-voicebank");
@@ -111,17 +155,45 @@ public static class Program {
                 case "--out": o.Out = Value("--out") ?? ""; break;
                 case "--seed": o.Seed = ulong.Parse(Value("--seed") ?? DefaultSeed.ToString()); break;
                 case "--report": o.Report = true; break;
+                case "--k1-stats": o.K1Stats = true; break;
                 case "--art-prefix": o.ArtPrefix = Value("--art-prefix") ?? "k0"; break;
                 case "--amp-convention": o.AmpConvention = Value("--amp-convention") ?? "sum"; break;
+                case "--sustain-mod": o.SustainMod = Value("--sustain-mod") ?? "off"; break;
+                case "--mod-depth": o.ModDepth = double.Parse(Value("--mod-depth") ?? "0.6"); break;
+                case "--mod-seed": o.ModSeed = ParseSeed(Value("--mod-seed") ?? "0x4B31"); break;
+                case "--mod-jitter-cents": o.ModJitterCents = double.Parse(Value("--mod-jitter-cents") ?? "3"); break;
+                case "--level-delta-max": o.LevelDeltaMaxDb = double.Parse(Value("--level-delta-max") ?? "0.5"); break;
+                case "--bend-test": o.BendTest = double.Parse(Value("--bend-test") ?? "0"); break;
+                case "--k1-report": o.K1Report = true; break;
+                case "--k1-ab": o.K1Ab = true; break;
+                case "--k1-ab-ms": o.K1AbMs = double.Parse(Value("--k1-ab-ms") ?? "4000"); break;
+                case "--k1-ladder": o.K1Ladder = true; break;
+                case "--k1c-probe": o.K1cProbe = true; break;
+                case "--k1c-continuity": o.K1cContinuity = true; break;
+                case "--k1-ladder-alt-voicebank": o.K1LadderAltVoicebank = Value("--k1-ladder-alt-voicebank"); break;
+                case "--k1-ladder-alt-lyric": o.K1LadderAltLyric = Value("--k1-ladder-alt-lyric"); break;
+                case "--k1-ladder-alt-lyric-file": o.K1LadderAltLyricFile = Value("--k1-ladder-alt-lyric-file"); break;
             }
         }
-        if (!o.Help && !o.Report && !o.ListAliases) {
+        if (!o.Help && !o.Report && !o.ListAliases && !o.K1Report && !o.K1Ab && !o.K1Stats && !o.K1Ladder && !o.K1cProbe && !o.K1cContinuity) {
             if (o.Synth is not ("classic" or "pulse" or "harmonic")) {
                 throw new ArgumentException("必须指定 --synth {classic,pulse,harmonic}");
             }
         }
+        if (o.SustainMod is not ("off" or "on")) throw new ArgumentException("--sustain-mod 只支持 off / on");
+        // B12 爬梯轮（tasks/K1 §13/§14）：深度扫描需要 --mod-depth ∈ {1,2,4,8} ⇒ 上界由 1 放宽到 8。
+        // 深度缩放实现语义**未改**（Modulate 仍按 _cfg.Depth 线性缩放 + 随 depth 缩放的硬钳位）；仅放宽 CLI 校验。
+        if (o.ModDepth < 0 || o.ModDepth > 8) throw new ArgumentException("--mod-depth 必须在 0..8（B12 爬梯轮放宽上界）");
         if (o.Rate is not (44100 or 48000)) throw new ArgumentException("--rate 只支持 44100 / 48000");
         return o;
+    }
+
+    /// <summary>接受十进制与 0x 十六进制（K1 的 `--mod-seed` 默认 0x4B31）。</summary>
+    internal static ulong ParseSeed(string s) {
+        s = s.Trim();
+        return s.StartsWith("0x", StringComparison.OrdinalIgnoreCase)
+            ? Convert.ToUInt64(s[2..], 16)
+            : ulong.Parse(s);
     }
 
     static void PrintHelp() {
@@ -143,7 +215,21 @@ public static class Program {
           --out <wav>            默认 artifacts/k0.wav
           --seed <n>             RNG 基种子（默认固定常量）
           --amp-convention {sqrt,sum}  幅度口径（默认 sqrt = 物理自洽：|H|=√sp、谐波幅度=√(2·带内功率)；sum = 任务书字面）
+          --sustain-mod {off,on}  K1 延音活气（默认 off = 与 K0 逐位一致；on = 特征域慢调制）
+          --mod-depth <0..8>      预设调制集合的整体缩放（默认 0.6；1.0 = 任务书 §1/§12 数值；B12 爬梯轮放宽上界到 8）
+          --mod-seed <n>          调制 RNG 基种子（默认 0x4B31；与核 RNG 分离）
+          --mod-jitter-cents <c>  f0 微抖钳位（默认 3 音分）
+          --level-delta-max <dB>  能量微漂钳位（默认 0.5 dB）
+          --bend-test <cents>     延音中段注入恒定弯音（V96 口径；不传 = 关）
           --report               跑完 A1–A8 并写 artifacts/k0-compare.md
+          --k1-report            K1：跑 B1–B11 并写 artifacts/{prefix}-compare.md（需 --sustain-mod on）
+          --k1-stats             K1：只打印死板度基线表（classic / harmonic）
+          --k1-ab                K1：生成 B11 听感 AB 成对 wav（off/on 各 4 s；--k1-ab-ms 可调）
+          --k1-ladder            K1：B12 爬梯轮——深度扫描 {1,2,4,8} + 成对素材 + 逐档客观数字，写 artifacts\k1c-ladder.md
+          --k1c-continuity       K1c：噪声流连续性自检（帧界 ±2 样本 vs 随机位置的 |Δ| 分布，p95 比 ≤1.2）
+          --k1-ladder-alt-voicebank <dir>   爬梯报告一并测量的第二音源目录（默认不测）
+          --k1-ladder-alt-lyric <别名>      第二音源别名
+          --k1-ladder-alt-lyric-file <文件> 第二音源别名文件（UTF-8）
         """);
     }
 
@@ -218,36 +304,39 @@ public static class Program {
     }
 
     // ------------------------------------------------------------------ 上下文
-    static Context Prepare(string root) {
-        string dir = ResolveVoicebankDir(root);
+    static Context Prepare(string root) => PrepareWith(root, _opt);
+
+    /// <summary>按给定的参数快照构造上下文（爬梯轮用它为第二音源造独立上下文，不改动全局参数）。</summary>
+    internal static Context PrepareWith(string root, Options opt) {
+        string dir = ResolveVoicebankDir(root, opt);
         bool synthetic = dir.Contains(Path.Combine("testdata", "synth-voicebank"), StringComparison.OrdinalIgnoreCase);
-        if (!string.IsNullOrEmpty(_opt.LyricFile)) {
-            _opt.Lyric = File.ReadAllText(_opt.LyricFile, Encoding.UTF8).Trim();
-            Console.WriteLine($"[lyric] 从文件读取别名：\"{_opt.Lyric}\"（{_opt.LyricFile}）");
+        if (!string.IsNullOrEmpty(opt.LyricFile)) {
+            opt.Lyric = File.ReadAllText(opt.LyricFile, Encoding.UTF8).Trim();
+            Console.WriteLine($"[lyric] 从文件读取别名：\"{opt.Lyric}\"（{opt.LyricFile}）");
         }
         var bank = Voicebank.Load(dir);
-        int lookupTone = _opt.Tone ?? 69;
-        var entry = bank.Lookup(_opt.Lyric, lookupTone)
-                    ?? throw new InvalidOperationException($"音源里找不到别名 \"{_opt.Lyric}\"（tone={lookupTone}）");
+        int lookupTone = opt.Tone ?? 69;
+        var entry = bank.Lookup(opt.Lyric, lookupTone)
+                    ?? throw new InvalidOperationException($"音源里找不到别名 \"{opt.Lyric}\"（tone={lookupTone}）");
         string wav = bank.WavPathOf(entry);
         double endMs = entry.CutoffMs > 0 ? -entry.CutoffMs : -entry.CutoffMs + entry.OffsetMs;
 
-        var cfg = RenderConfig.ForSampleRate(_opt.Rate);
+        var cfg = RenderConfig.ForSampleRate(opt.Rate);
         var cache = new AnalysisCache();
         var analyzed = cache.Get(wav, cfg);
         var probeSpec = new NoteSpec {
-            Tone = lookupTone, LengthMs = _opt.Ms, OffsetMs = entry.OffsetMs, EndMs = endMs,
+            Tone = lookupTone, LengthMs = opt.Ms, OffsetMs = entry.OffsetMs, EndMs = endMs,
             ConsonantMs = entry.ConsonantMs, PreutteranceMs = entry.PreutteranceMs, Velocity = 1.0, Gain = 0.7,
         };
         var probe = new NoteRenderer(analyzed, cfg, probeSpec);
-        int tone = _opt.Tone ?? MedianTone(analyzed, probe.SustainRegion, lookupTone);
+        int tone = opt.Tone ?? MedianTone(analyzed, probe.SustainRegion, lookupTone);
 
         var spec = new NoteSpec {
-            Tone = tone, LengthMs = _opt.Ms, OffsetMs = entry.OffsetMs, EndMs = endMs,
+            Tone = tone, LengthMs = opt.Ms, OffsetMs = entry.OffsetMs, EndMs = endMs,
             ConsonantMs = entry.ConsonantMs, PreutteranceMs = entry.PreutteranceMs, Velocity = 1.0, Gain = 0.7,
         };
         return new Context {
-            Root = root, Opt = _opt, VoicebankDir = dir, Synthetic = synthetic, Bank = bank,
+            Root = root, Opt = opt, VoicebankDir = dir, Synthetic = synthetic, Bank = bank,
             Entry = entry, SourceWav = wav, Spec = spec, Tone = tone,
         };
     }
@@ -323,7 +412,7 @@ public static class Program {
             Harness.Calibrate(ctx, synth, rate, out string log);        // M1：只诊断，不写回 Gain
             Console.WriteLine(log);
         }
-        var stats = Harness.Render(ctx, synth, rate, _opt.Whole, chunk, gain);
+        var stats = Harness.Render(ctx, synth, rate, _opt.Whole, chunk, gain, Harness.ModulatorForCtx(ctx, ctx.Window(rate)));
         string outPath = string.IsNullOrEmpty(_opt.Out) ? Path.Combine(ctx.Root, "artifacts", "k0.wav") : _opt.Out;
         if (!Path.IsPathRooted(outPath)) outPath = Path.Combine(ctx.Root, outPath);
         AudioIo.WriteMonoFloat(outPath, stats.Samples, rate);
@@ -350,8 +439,10 @@ public static class Program {
             Harness.Calibrate(ctx, synth, rate, out string log);        // M1：只诊断，不写回 Gain
             Console.WriteLine(log);
         }
-        var a = Harness.Render(ctx, synth, rate, whole: false, chunkFrames: chunk, gain: gain);
-        var b = Harness.Render(ctx, synth, rate, whole: true, chunkFrames: chunk, gain: gain);
+        var a = Harness.Render(ctx, synth, rate, whole: false, chunkFrames: chunk, gain: gain,
+                               Harness.ModulatorForCtx(ctx, ctx.Window(rate)));
+        var b = Harness.Render(ctx, synth, rate, whole: true, chunkFrames: chunk, gain: gain,
+                               Harness.ModulatorForCtx(ctx, ctx.Window(rate)));
         bool equal = a.Sha == b.Sha;
         Console.WriteLine($"== A2 分块 == 整段（{synth}@{rate}，chunk={chunk} 帧 = {_opt.ChunkMs:F0} ms，增益 {gain:F6}） ==");
         Console.WriteLine($"  分块 {a.Samples.Length} 样本 sha256={a.Sha}");
@@ -388,6 +479,9 @@ public static class Program {
         }
         Harness.Calibrate(ctx, synth, rate, out string log);            // M1：只诊断，不写回 Gain
         Console.WriteLine(log);
+        var bw = Harness.BendWindow(w);
+        var mod = Harness.ModulatorFor(ctx, frames + 4, w.SustainStartOut, bw.From, bw.To);
+        if (mod != null) pframes = Harness.ModulateFrames(mod, pframes, (double)w.Hop / w.Fs);
         var kernel = Harness.Create(synth, cfg, _opt.Seed, frames + 4, w.SpScale, CliGain, _opt.AmpConvention == "sqrt");
         var first = RenderTwice(kernel, pframes, frames * hop, out var second);
         string shaFirst = AudioIo.Sha256(first);
