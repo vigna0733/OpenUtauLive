@@ -8,7 +8,7 @@ namespace OuLive.Engine;
 ///
 /// 读入时机（硬要求）：<c>OULIVE_SYNTHK</c> / <c>OULIVE_MOD_DEPTH</c> 在 `Options.Parse`
 /// **之前**于 <c>Program.Main</c> 拦截（见 <see cref="FromEnvironment"/>）；
-/// 未设时 <see cref="Enabled"/>=false ⇒ 引擎**零代码路径差异**（classic 原封不动）。
+/// **K4 阶段 B**：未设/留空 = **new（默认）**；`OULIVE_SYNTHK=classic` = 回退键（classic 原路径零变化）。
 ///
 /// 数字口径（P4）：
 ///   · `OULIVE_MOD_DEPTH` 默认 **4**（K1 裁6 的默认档）；**0 = off**（完全不挂调制器）；
@@ -41,13 +41,14 @@ public sealed class SynthKernelState {
         log = null;
         string? raw = Environment.GetEnvironmentVariable("OULIVE_SYNTHK");
         string val = (raw ?? "").Trim().ToLowerInvariant();
-        if (val.Length == 0 || val == "classic") {
-            if (val == "classic") log = "[engine] 合成核=classic（显式）";
+        // K4 阶段 B：缺省态 = new（未设/留空均走 new）；`classic` 为回退键（原路径零变化）。
+        if (val == "classic") {
+            log = "[engine] 合成核=classic（显式）";
             return null;
         }
-        if (val != "new") {
-            log = $"[engine] **OULIVE_SYNTHK=\"{raw}\" 不认识** ⇒ 失效安全：回 classic（可用取值：classic / new）";
-            return null;
+        // 未知值 = 排版错误防御：不拒绝启动，按**默认 new** 继续并打醒目"未知值已忽略"警告（K4/D79）。
+        if (val.Length > 0 && val != "new") {
+            log = $"[engine] **OULIVE_SYNTHK=\"{raw}\" 不认识** ⇒ 未知值已忽略，按默认 new（可用取值：classic / new）\n";
         }
         var st = new SynthKernelState { Enabled = true };
         string? depthRaw = Environment.GetEnvironmentVariable("OULIVE_MOD_DEPTH");
@@ -55,7 +56,7 @@ public sealed class SynthKernelState {
                 System.Globalization.CultureInfo.InvariantCulture, out double d) && d >= 0) {
             st.ModDepth = d;
         }
-        log = RecipeLog + $" | OULIVE_MOD_DEPTH={st.ModDepth:F2}" +
+        log = (log ?? "") + RecipeLog + $" | OULIVE_MOD_DEPTH={st.ModDepth:F2}" +
               (st.ModDepth <= 0 ? "（**调制器不挂**）" : "") +
               $" | seed=0x{st.Seed:X} mod-seed=0x{st.ModSeed:X}";
         return st;

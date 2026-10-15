@@ -3183,3 +3183,68 @@ dotnet run --project tools\OuLive.SynthSpike -c Release --no-build -- --voiceban
 engine `--selftest` classic（峰值 0.2804、欠载 0）/ new realtime-512（峰值 0.1377、欠载 0）**双双通过**；`verify-abi` **25 项全过**（输出 `artifacts\r11-reg-selftest-*.txt` / `r11-reg-abi.txt`）。
 
 **命令**：重渲 / 三门 / 缺陷复测逐条见 `artifacts/r11-report.md` §10/§11/§12；偏差表 v19 见同报告 §13。
+
+---
+
+## V109 · K4 阶段 B：合成核默认切换（`OULIVE_SYNTHK` 缺省 classic → new；D79）
+
+**断言（`tasks/K4-默认切换与真机验证.md` §3 阶段 B）**：默认合成态由 classic 切为 new —— **未设/留空 `OULIVE_SYNTHK` = new**；
+`OULIVE_SYNTHK=classic` 为**回退键**（classic 原控制路径**零变化**，保留 classic 锚）；
+其它未知值按"排版错误防御"= **不拒绝启动、按默认 new + 打印"未知值已忽略"警告**。
+`OULIVE_MOD_DEPTH` 默认仍 **4**（0=off）。
+
+**手段（文件级只动 1 处，K4 §3 微轮）**：`engine/OuLive.Engine/SynthKernelState.cs` 的 `FromEnvironment`：
+缺省判定 `val.Length==0 || val=="classic"` ⇒ `val=="classic"`；未知值分支 `return null`（失效安全回 classic）
+⇒ **落穿到 new 并在配方日志前拼"未知值已忽略"警告**。**其它 engine / `shared/` / `plugin/` / `Modulator` / 两核 文件 `git diff` 空**。
+文档同步：`docs/07-已知良好配置.md` §一 部署注记 + §八（状态/§8.1 开关/§8.2 冒烟/§8.4-2 UI 标注/§8.4-5 回退）+
+`artifacts/fl-deploy/UNDO-回退说明.txt`（均属"文档"，非 engine 代码）。
+
+**构建指纹**：`OuLive.Engine.dll = 3CEE0AF1FA49…`（07:46:48）、`OuLive.Synth.dll = FD6F7EBA4502…`（未重编译，与 K3 同）、
+`OuLive.Render.dll = 95324A3775AD…`。基线 = HEAD `aa4f7ea`（同树预改构建 `OuLive.Engine.dll = 6343B2FFD2E9…`）。
+
+### R1-c · classic 回退键逐位（一票否决）
+
+```powershell
+$env:OULIVE_SYNTHK='classic'
+dotnet run --project engine\OuLive.Engine -c Release --no-build -- --render-range out.wav --length 3000 --note 55:200:1500 --sample-rate 44100 --voicebank testdata\synth-voicebank --lyrics a
+```
+| 臂 | 样本字节 sha256 | 判定 |
+|---|---|---|
+| HEAD `aa4f7ea` 基线（未设 = 当时缺省 classic） | `ecd3baeed3a0cc4dfa92a586650cc5ed8e9f8e4458b22133bb6e64fc59f5301b` | — |
+| 本轮 `OULIVE_SYNTHK=classic`（显式回退键） | `ecd3baeed3a0cc4dfa92a586650cc5ed8e9f8e4458b22133bb6e64fc59f5301b` | ✅ **逐位相等**（== K3/R1 锚） |
+
+### R2-new · 新缺省态逐位桥
+
+```powershell
+# 缺省（不设 OULIVE_SYNTHK）= new；mod off 用 OULIVE_MOD_DEPTH=0
+dotnet run --project engine\OuLive.Engine -c Release --no-build -- --render-range eng.wav --length 1500 --note 55:0:1500 --format float --no-release --at 0 --gain 1 --sample-rate 44100 --voicebank testdata\synth-voicebank --lyrics a
+```
+| 臂 | 样本字节 sha256 | 与 K3 交接锚 | 判定 |
+|---|---|---|---|
+| **缺省 new + `OULIVE_MOD_DEPTH=0`**（mod off） | `b2159cc80073faff6b517defcd79a3016d6be3e3bbfd492c409949539f8a63fa` | `b2159cc8…` | ✅ 逐位相等 |
+| **缺省 new + 缺省深度 4**（mod on d4） | `17e20a084896ab05a70cab6ca84793a75f0701812095e70ae52f2f379c5afd26` | `17e20a08…` | ✅ 逐位相等 |
+
+### 三场景矩阵（实测输出，`--selftest --realtime --block 512`）
+
+| 场景 | 环境 | 实走路径（引擎 stderr） | 峰值 / RMS | 欠载块数 | 结论 |
+|---|---|---|---|---|---|
+| ① 缺省 | 不设 | **new**（配方日志） | 0.1377 / 0.04091 | **0** | ✅ |
+| ② 显式 classic | `OULIVE_SYNTHK=classic` | classic（`合成核=classic（显式）`） | 0.2804 / 0.08135 | **0** | ✅ |
+| ③ 未知值防御 | `OULIVE_SYNTHK=xyz` | **new**（先打"未知值已忽略"警告 + 配方） | 0.1377 / 0.04091 | **0** | ✅ |
+
+### 回归四连
+
+| 检查 | 结果 |
+|---|---|
+| `dotnet build OpenUtauLive.slnx -c Release` | 0 error |
+| `scripts/verify-abi.ps1` | exit 0，**25 项全过** |
+| engine `--selftest`（classic / new，非实时） | 双通过（0.2804 / 0.05770、0.1377 / 0.03879），欠载 0 |
+| `scripts/cross-lang-check.ps1` | exit 0，跨语言端到端通过 |
+
+**缺省语义变更 + D79 登记**：切默认为**用户可见行为变更**（此前 new 必须显式打开）——新增偏差
+**D79 = 合成核默认态由 classic 切至 new**（含未知值语义由"失效安全回 classic"改为"默认 new + 警告"）；
+**D76/D77/D78 一字不动**。偏差表 **v19 → v20**（承接 v18/D75）见 `artifacts/k4b-report.md` §5 与 `artifacts/r11-report.md` §13.3。
+
+**命令 / 产物**：场景日志 `artifacts/k4b-sc1-default.txt` / `k4b-sc2-classic.txt` / `k4b-sc-unknown.txt`；
+R1-c `artifacts/k4b-head-classic.*`（基线）+ `k4b-r1c-classic.*`；R2-new `k4b-r2-new-{off,d4}.*`；
+回归 `artifacts/k4b-reg-{abi,crosslang,selftest-classic,selftest-new}.txt`。
