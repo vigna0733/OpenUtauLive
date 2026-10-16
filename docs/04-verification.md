@@ -3826,3 +3826,84 @@ dotnet run --project tools\OuLive.SynthSpike -c Release --no-build -- --voiceban
 **D112** **K5 12 条裁定归档（R1–R12）**：R1 G5 口径改写（见 D111）｜R2 默认 CC20（`[bind]` 可覆盖 71）｜R3 note-sound=1｜R4 note 缺省关｜R5 保留 `lyrics.txt`｜R6 第一轮不做多表/切歌｜R7 第一轮不做 alias→oto 列｜R8 mtime 热载入不进第一轮｜R9 select-mode 缺省 hold｜R10 工具 `.ps1`（BOM 纪律）｜R11 `[meta]` 信息性｜R12 V 号自 V117 起。**本批=B1（R1/R2/R5/R7/R11 落地范围）**；**D109 等历史条目一字不动**（承接 v18…v27）。
 
 **命令 / 产物**：三态捕获 `artifacts/k5b1-capture.ps1` → `artifacts/k5b1-{before,after}-{a-env-legacy,b-file-legacy,c-file-modern,d-file-legacy-rev,e-file-modern-rev,k-table-bom,l-legacy-bom}.err`；错误样例 `artifacts/k5b1-bad-*.txt` + `artifacts/k5b1-bad-compare.txt`；回归 `artifacts/k5b1-reg-*.txt`（selftest/k3b/driver/k4a-*/abi/crosslang/conv/aeq/areset）；参照备份 `artifacts/k5b1-ref-k4a-{instrument,real}-report.md`；HEAD 快照 `artifacts/k5b1-before/`；主报告 `artifacts/k5b1-report.md`（含 **偏差表 v28**）。
+
+---
+
+## V118 · K5 B1b：插件侧读新格式表 → `setLyrics`（**G1 端到端打通**；插件侧旧输入逐字节不变）
+
+**依据**：`tasks/K5-歌词与音素接口.md` §12 裁K5（R1/R2/R5/R7/R9/R11）；B1 报告 §9.2「已知跨组件边界」（插件侧仍以 legacy 规则读表 ⇒ G1 待 B1b）。本轮 = **B1b 批**：`plugin/src/plugin.cpp` 读新格式表 → **复用现有 `setLyrics` IPC** 推给引擎（**完成 G1 端到端**）。基线 = HEAD **`7be8cd0`**（B1 已入库）。**只动插件侧** `plugin/src/plugin.cpp`（K3 P6(a)：**+297 行、0 删行**）；`engine/`（`OuLive.Engine.dll` 逐字节不变）、`shared/`、kernels/`Modulator`、`docs/10/11`、`docs/07`（只加附段）、`docs/04`（V118）沿白名单（报告 §9）。
+
+**G5 口径（R1，承接 V117）**：新格式仍**完全 opt-in**（靠表头 `#!oulive-table 1`）；**legacy 输入（无表头 / `OULIVE_LYRICS`）下插件取词与日志逐字节不变** —— 双构建（HEAD 插件 vs 本轮插件）实测（步骤 2）。
+
+### 步骤 1 · 实现（插件侧唯一改动面 = 歌词文件读取点）
+
+- `plugin/src/plugin.cpp` 新增：`DetectTableHeader` / `ParseModernTable`（+ `TrimWs`/`StripInlineComment`/`Utf8WhitespaceBytes`）—— **逐条移植** `engine/OuLive.Engine/TableLoader.cs` 的 `TryReadHeader`/`ParseModern`/`SectionName`/`ParseKeyValue`/`ParseRow`/`StripInlineComment`（段名严格 `^\[name\]$`、整行 `#` 注释、`[meta]/[bind]` 行内 `#` 注释、`[table]` 首列=歌词、`|` 分列（无 `|` 时 TAB）、余列仅存储、错误带 1 基行号、BOM 防御）。
+- 入口守卫（`LyricsFromEnv` 新增**分支**，1 行判定）：文件**首条实体行** = 表头 ⇒ 走新解析并**自带日志**；否则落入**下方 legacy 原语句（一字未改）**。
+- `[meta]`/`[bind]` **解析存储**（本批**行为零生效**，B2 接线）；`[table]` 首列按**文件行序**进 `self->lyrics` ⇒ 复用既有 `PushStateToEngine` 的 `setLyrics`（**无新 IPC**）。
+- 插件日志（新格式）：`[plugin] 歌词表来自文件 <路径> 新格式 v1：N 项（首项「X」、末项「Y」） ✓` + 可选 `表 [meta]/[bind]` 行；错误：`[plugin] **歌词表格式错误**（<路径>）：第 N 行：<原因>` + 「表头存在即不降级」澄清（与引擎同口径）。
+
+### 步骤 2 · G5 旧输入不变锚（**双构建逐字节**）＋ 新格式 opt-in
+
+方法：真插件（mini CLAP 宿主 `ou_live_clap_check.exe` → 插件 → 引擎），同一输入在 **HEAD 插件**（`git stash` 前）与本轮插件（+297 行）各跑一遍，捕获 `plugin.log` 的**歌词相关行**（`artifacts/k5b1b-e2e.ps1`）。
+
+| 组 | 输入 | HEAD 插件 | 本轮插件 | 判定 |
+|---|---|---|---|---|
+| **(a)** legacy `lyrics.txt`（无头，8 行） | `k5b1-legacy.txt` | `歌词表来自文件 …：8 项（首项「く」）✓` | **逐字节相同**（6 行歌词相关行全等） | ✅ |
+| **(b)** 新格式文件 | `k5b1b-table.txt`（8 条 `[table]`） | `20 项（首项「#!oulive-table 1」）`（legacy 误读，**旧行为**） | `新格式 v1：8 项（首项「t01」、末项「t08」）` | ✅ **唯一且刻意**（opt-in） |
+
+> 引擎侧旧输入锚同步复跑（`k5b1-capture.ps1 -Tag b1b`）：`[engine]` 的歌词相关行对 `k5b1-after-*.err`（B1 记录件）**逐字节相同**（a/b/c/k/l 五例）；引擎 `OuLive.Engine.dll` sha `F0B75FED…` == 本轮基线（源码零 diff）。
+
+### 步骤 3 · 双端行序自检（**逐行 diff = 0**）
+
+引擎侧行序 = 真 `TableLoader.cs`（`rowcheck` 小工具引用**已构建引擎程序集**，临时目录、不入仓）；插件侧行序 = `plugin.log` 的 `歌词表 = [...]`。**12 例全等**（`artifacts/k5b1b-parity.txt`，`ALL-VERDICTS-MATCH = True`）：`k5b1b-table{,-9}`、`k5b1-table{,-rev,-bom}`（含 UTF-8 日文、BOM、逆序）；legacy 3 例引擎 `NOT-MODERN` / 插件 legacy 路径（一致）；5 例格式错误**双端行号全等**（4/3/1/4/4）。
+
+> **语义对照（唯一文本差异）**：错误信息里「**本引擎**」↔ 插件写「**本插件**」（`未知段落…（本引擎/本插件认识：…）`、版本信息 `（本引擎/本插件只认…）`）—— 自我标识用词不同，**行号 / 原因 / 判定完全一致**。其余段名/注释/换行/分列/别名语义（`TableLoader.cs` ↔ `plugin.cpp`）**逐条无分叉**（报告 §3 对照表）。
+
+### 步骤 4 · G1 端到端（**改文件即生效**，冷载入语义）
+
+`k5b1b-table.txt`（8 条）改一行加 `t09` ⇒ `k5b1b-table9.txt`（9 条），**重启插件/FL**（此处 = 重跑 mini 宿主，全新进程 + 重新拉起引擎）：
+
+| 轮 | 插件日志 | 引擎日志（`setLyrics` 回执） |
+|---|---|---|
+| 8 条 | `[plugin] 歌词表来自文件 … 新格式 v1：8 项（首项「t01」、末项「t08」） ✓` | `[engine] 歌词表：8 个音素，key switch [24, 24]` |
+| 9 条 | `[plugin] 歌词表来自文件 … 新格式 v1：9 项（首项「t01」、末项「t09」） ✓` | `[engine] 歌词表：9 个音素，key switch [24, 24]` |
+
+> 证据 `artifacts/k5b1b-e2e-evidence.txt`（终版 clap 构建 `Oct 16 2026 13:28:31`）。**G1 语义 = 冷载入**（R8：本批**不做** mtime 热载入；改文件后需重启插件/FL 生效）。owner 侧真机复现步骤见 `docs/07` §8.10.1。
+
+### 步骤 5 · 兼容性自检（全绿，逐项对照记录值）
+
+| 检查 | 命令 | 本轮结果 | 记录值 | 判定 |
+|---|---|---|---|---|
+| 构建 | `dotnet build OpenUtauLive.slnx -c Release` | 0 错误 | — | ✅ |
+| 插件构建 | `cmake --build plugin/build --config Release --target ou_live_clap ou_live_clap_check` | 0 错误（仅既有 `getenv`/`wchar_t→char` 警告） | — | ✅ |
+| ABI | `scripts\verify-abi.ps1` | exit 0，**25 项全部一致** | 25/25 | ✅ |
+| 跨语言 | `scripts\cross-lang-check.ps1` | exit 0，端到端通过 | 通过 | ✅ |
+| selftest 双态 | `--selftest` classic / new(512) | 双「自检通过」、欠载 0 | 双通过/0 | ✅ |
+| K3b B1 | `--k3b-report` | **8/8 逐位** + B1b `0.0/0.0/0 bin`（8 条 sha == V112/113/116/117） | 8/8 + B1b | ✅ |
+| K3 驱动 | `--k3-driver-selftest --out artifacts\k5b1b-reg-driver.md` | 「阶段二自证判定：✓ 三项全绿」 | 同 | ✅ |
+| K4a N1/N2（合成源） | `--k4a-report`（`testdata\synth-voicebank`） | 再生 == 记录件**逐字节**（5077 B） | 同 | ✅ |
+| K4a N1/N2（真实源） | `--k4a-report --lyric-file artifacts\k0-lyric-a.txt`（`OULIVE_VOICEBANK`） | 再生 == 记录件**逐字节**（5096 B） | 同 | ✅ |
+| convert-stereo | `--convert-stereo` 两臂 | == `r11-live-mono-{classic,new}.wav`（**逐字节**） | 同 | ✅ |
+| assert-equal/reset | `--assert-equal` / `--assert-reset` | `b2159cc80073…63fa` / `342fca4644d2a61b…3b7e39` | 同 | ✅ |
+| engine classic 锚 | `OULIVE_SYNTHK=classic --render-range … --note 55:200:1500`（wav16 data） | `ecd3baeed3a0cc4dfa92a586650cc5ed8e9f8e4458b22133bb6e64fc59f5301b` | 同 | ✅ |
+| 引擎旧输入锚 | `artifacts\k5b1-capture.ps1 -Tag b1b` | a/b/c/k/l 歌词行 == `k5b1-after-*.err`（B1 记录件）**逐字节** | 同 | ✅ |
+| CLAP 检查器 | `ou_live_clap_check.exe <clap> N` | 「CLAP 壳通过」（能出声、端口齐备、PDC、参数/状态可用） | 通过 | ✅ |
+
+> **`--k5b1` CLI 说明**：派发清单里的 `--k5b1 舊读` **在代码库中不存在同名 CLI**（`rg --k5b1` 无命中）；实质需求 = **B1 批的旧输入读表锚全等**，已由上表「引擎旧输入锚」+ 步骤 2 的 (a)(b) 双构建逐字节覆盖（判据无异议、按实质执行；报告 §9 登记）。
+
+### 构建指纹（`plugin/build/Release/ou_live_clap.clap`，本轮唯一变化的二进制）
+
+| 目标 | HEAD 快照 | 本轮 | 变化 |
+|---|---|---|---|
+| `ou_live_clap.clap` | 119 296 B `0195E5BE2297E625…` | **138 752 B `94B3E52B953387AA…`**（构建 `Oct 16 2026 13:28:31`） | **变**（+297 行源码） |
+| `ou_live_clap_check.exe` | — | 38 400 B `FDD15A079D44B572…` | 源码零 diff |
+| `engine/OuLive.Engine.dll` | `F0B75FEDF58697D4…` | `F0B75FEDF58697D4…` | **不变**（引擎源码零 diff） |
+
+> **`ou_live_clap.clap` 的 sha 非跨重建可复现**（MSVC 链接器在 PE 头写入链接时间戳；同源码 `touch` 后重链即变 sha）—— 该 sha 标识**本轮交付的二进制工件**，不标识源码。工件留档 `artifacts/k5b1b-ou_live_clap.clap`。
+
+### B5 ✓（只加）：偏差表 v28 → **v29**（D113–D114）
+
+**D113** **插件读表启用新格式（端到端 G1）**：`plugin/src/plugin.cpp` 在歌词文件读取点新增**入口分支** —— 首条实体行 = `#!oulive-table 1` ⇒ 走**逐条移植** `TableLoader.cs` 的新解析器（`[meta]/[bind]/[table]`；同段名/注释/换行/分列/行号语义）；`[table]` 首列按文件行序进 `self->lyrics`，**复用既有 `setLyrics` IPC**（无新契约）；`[meta]/[bind]` 解析存储、**本批零生效**（B2 接线）。**legacy 分支（`LyricsFromFile` / `LyricsFromEnv` 原语句）逐字未改**（K3 P6(a)）⇒ 插件侧旧输入逐字节不变。**唯一文本差异** = 错误信息自称「本插件」而非「本引擎」（引擎侧信息一字不动）。
+**D114** **G1 语义 = 冷载入**（登记，R8）：改 `lyrics.txt` 后需**重启插件/FL**（下次启动生效）；本批**不做** mtime 热载入，**不改** `OULIVE_LYRICS` env。**D110–D112 等历史条目一字不动**（承接 v18…v28）。
+
+**命令 / 产物**：E2E 捕获 `artifacts/k5b1b-e2e.ps1`（`Start-Process` 重定向，避免管道阻塞）→ `artifacts/k5b1b-{modern8,modern9,jp8,jprev,jpbom,legacy8,legacybom,bad1..bad5}.log`；证据 `artifacts/k5b1b-e2e-evidence.txt`；双端行序/错误对照 `artifacts/k5b1b-parity.ps1` + `artifacts/k5b1b-parity.txt` + `artifacts/k5b1b-engine-rows.txt`；BOM/唯一 token 表 `artifacts/k5b1b-table{,-9}.txt`；HEAD 插件对照 `artifacts/k5b1b-before-*.log`；回归 `artifacts/k5b1b-reg-*.txt`；参照/再生 `artifacts/k5b1-ref-k4a-*.md` / `artifacts/k5b1b-new-k4a-*.md`；工件 `artifacts/k5b1b-ou_live_clap.clap`；主报告 `artifacts/k5b1b-report.md`（含 **偏差表 v29**）。

@@ -14,6 +14,7 @@
 #include <clap/clap.h>
 
 #include <atomic>
+#include <cctype>     // **K5 B1b**：新格式表解析用（isalnum/tolower）✓
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -243,7 +244,303 @@ KeySwitchRange KeySwitchFromEnv() {
   return range;
 }
 
+// ---------------------------------------------------------------------------
+// **K5 B1b · F1 新格式表解析（插件侧）** —— 与引擎 `engine/OuLive.Engine/TableLoader.cs`
+// **逐条语义对齐**（同一文件、同一行序；避免"两处解析器行为分叉"）。
+//
+// 进入条件：文件**第一条非空、非注释行** = `#!oulive-table N`（允许其前有空行 / 前导 `#` 注释）。
+//   · `[meta]`：仅记录、打印（R11/R-30；不改运行时音源）；
+//   · `[bind]`：**解析存储、本批行为零生效**（B2 才接线 —— R2）；
+//   · `[table]`：每行 = 一条歌词，**首列 = 歌词文本**（行序 = 文件原样），余列 metadata 仅存储；
+//   · 格式错误：打印**明确行号**且**不降级为 legacy**（与引擎同一口径）。
+// **legacy 分支（`LyricsFromFile` / `LyricsFromEnv` 下方原语句）一字未改** —— K3 P6(a)：只增行 / 分支。
+// ---------------------------------------------------------------------------
+
+const char kTableMagic[] = "#!oulive-table";
+
+// .NET `char.IsWhiteSpace` 的等价集（忠实移植 `.Trim()`）：返回该字符的 UTF-8 字节数，0 = 非空白。
+int Utf8WhitespaceBytes(const std::string& s, size_t pos) {
+  const unsigned char c = static_cast<unsigned char>(s[pos]);
+  if (c < 0x80) {
+    switch (c) {
+      case 0x09: case 0x0A: case 0x0B: case 0x0C: case 0x0D: case 0x20: return 1;
+      default: return 0;
+    }
+  }
+  uint32_t cp = 0;
+  int len = 0;
+  if ((c & 0xE0) == 0xC0) { cp = c & 0x1Fu; len = 2; }
+  else if ((c & 0xF0) == 0xE0) { cp = c & 0x0Fu; len = 3; }
+  else if ((c & 0xF8) == 0xF0) { cp = c & 0x07u; len = 4; }
+  else return 0;
+  if (pos + static_cast<size_t>(len) > s.size()) return 0;
+  for (int i = 1; i < len; ++i) {
+    const unsigned char cc = static_cast<unsigned char>(s[pos + static_cast<size_t>(i)]);
+    if ((cc & 0xC0) != 0x80) return 0;
+    cp = (cp << 6) | (cc & 0x3Fu);
+  }
+  switch (cp) {
+    case 0x85: case 0xA0: case 0x1680:
+    case 0x2028: case 0x2029: case 0x202F: case 0x205F: case 0x3000:
+      return len;
+    default: break;
+  }
+  return (cp >= 0x2000 && cp <= 0x200A) ? len : 0;
+}
+
+// 去首尾空白（等价引擎的 `.Trim()`；含 \r）。
+std::string TrimWs(const std::string& s) {
+  size_t b = 0, e = s.size();
+  while (b < e) {
+    const int n = Utf8WhitespaceBytes(s, b);
+    if (n == 0) break;
+    b += static_cast<size_t>(n);
+  }
+  while (e > b) {
+    size_t k = e - 1;
+    while (k > b && (static_cast<unsigned char>(s[k]) & 0xC0) == 0x80) --k;
+    const int n = Utf8WhitespaceBytes(s, k);
+    if (n == 0 || k + static_cast<size_t>(n) != e) break;
+    e = k;
+  }
+  return s.substr(b, e - b);
+}
+
+// 剥除行内注释：第一个"行首或空白之后"的 `#` 起截断（`a#b` 不算注释）—— 移植 `StripInlineComment`。
+std::string StripInlineComment(const std::string& s) {
+  for (size_t i = 0; i < s.size(); ++i) {
+    if (s[i] != '#') continue;
+    if (i == 0) return s.substr(0, i);
+    size_t k = i - 1;
+    while (k > 0 && (static_cast<unsigned char>(s[k]) & 0xC0) == 0x80) --k;
+    const int n = Utf8WhitespaceBytes(s, k);
+    if (n != 0 && k + static_cast<size_t>(n) == i) return s.substr(0, i);
+  }
+  return s;
+}
+
+// 新格式解析结果（本批只用 `lines` 驱动取词；`meta`/`bind` 解析存储、零生效）。
+struct ModernTable {
+  bool ok = false;              // 解析成功？（false = 格式错误）
+  int version = 0;              // 表头版本（-1 = 版本缺失 / 非法）
+  std::string header;           // 表头原文
+  std::vector<std::string> sections;
+  std::vector<std::string> lines;                              // [table] 首列（行序 = 文件原样）
+  std::vector<std::pair<std::string, std::string>> meta, bind; // 解析存储（本批不生效）
+  std::vector<std::string> diag;
+  std::string error;            // 格式错误描述（含"第 N 行"）
+};
+
+// 首条实体行是否 = 表头（移植 `TableLoader.TryReadHeader`）。
+bool DetectTableHeader(const std::string& raw, int* version, std::string* header) {
+  *version = 0;
+  header->clear();
+  std::string text = raw;
+  if (text.size() >= 3 && static_cast<unsigned char>(text[0]) == 0xEF &&
+      static_cast<unsigned char>(text[1]) == 0xBB && static_cast<unsigned char>(text[2]) == 0xBF) {
+    text.erase(0, 3);   // BOM 防御（V100 教训；调用方已剥一次）
+  }
+  size_t start = 0;
+  while (start <= text.size()) {
+    const size_t nl = text.find('\n', start);
+    const std::string line = (nl == std::string::npos) ? text.substr(start) : text.substr(start, nl - start);
+    start = (nl == std::string::npos) ? text.size() + 1 : nl + 1;
+    const std::string t = TrimWs(line);
+    if (t.empty()) continue;
+    if (t.starts_with(kTableMagic)) {
+      *header = t;
+      const std::string rest = TrimWs(t.substr(std::strlen(kTableMagic)));
+      bool digits = !rest.empty();
+      for (const char ch : rest) {
+        if (ch < '0' || ch > '9') { digits = false; break; }
+      }
+      *version = (!digits || rest.size() > 9) ? -1 : std::atoi(rest.c_str());
+      return true;
+    }
+    if (t[0] == '#') continue;   // 前导注释：跳过
+    return false;                // 第一个实体行不是表头 ⇒ legacy
+  }
+  return false;
+}
+
+// 移植 `TableLoader.ParseModern`（段落 / 键值 / 表行 / 行内注释 / 错误行号）。
+ModernTable ParseModernTable(const std::string& raw, int version, const std::string& header) {
+  ModernTable file;
+  file.version = version;
+  file.header = header;
+  int header_line_no = -1;
+  std::string section;   // ""（尚未进段）/ meta / bind / table
+  size_t start = 0;
+  int line_no = 0;
+  while (start <= raw.size()) {
+    const size_t nl = raw.find('\n', start);
+    const std::string line = (nl == std::string::npos) ? raw.substr(start) : raw.substr(start, nl - start);
+    start = (nl == std::string::npos) ? raw.size() + 1 : nl + 1;
+    ++line_no;
+    const std::string t = TrimWs(line);
+    if (t.empty()) continue;
+    if (header_line_no < 0 && t.starts_with(kTableMagic)) { header_line_no = line_no; continue; }
+    if (t[0] == '#' && !t.starts_with("#!")) continue;   // `#` 开头 = 注释
+
+    if (t[0] == '[') {   // 段落头（必须严格 `[name]`）
+      bool valid = t.size() >= 3 && t.back() == ']';
+      std::string name;
+      if (valid) {
+        name = t.substr(1, t.size() - 2);
+        valid = !name.empty();
+        if (valid) {
+          for (const unsigned char ch : name) {
+            if (!(std::isalnum(ch) || ch == '_' || ch == '-' || ch >= 0x80)) { valid = false; break; }
+          }
+        }
+      }
+      if (!valid) {
+        file.error = "第 " + std::to_string(line_no) + " 行：段落名格式非法：`" + t +
+                     "`（应为 [meta] / [bind] / [table]）";
+        return file;
+      }
+      for (char& ch : name) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+      if (name != "meta" && name != "bind" && name != "table") {
+        file.error = "第 " + std::to_string(line_no) + " 行：未知段落 `[" + name +
+                     "]`（本插件认识：[meta] / [bind] / [table]）";
+        return file;
+      }
+      section = name;
+      bool dup = false;
+      for (const std::string& s : file.sections) { if (s == name) { dup = true; break; } }
+      if (dup) {
+        file.diag.push_back("第 " + std::to_string(line_no) + " 行：段落 [" + name + "] 重复出现（后段内容并入前段）");
+      } else {
+        file.sections.push_back(name);
+      }
+      continue;
+    }
+
+    if (section == "meta" || section == "bind") {   // `键 = 值`
+      const size_t eq = t.find('=');
+      if (eq == std::string::npos || eq == 0) {
+        file.error = "第 " + std::to_string(line_no) + " 行：[" + section + "] 段应为 `键 = 值`：`" + t + "`";
+        return file;
+      }
+      const std::string key = TrimWs(t.substr(0, eq));
+      if (key.empty()) {
+        file.error = "第 " + std::to_string(line_no) + " 行：[" + section + "] 段的键为空：`" + t + "`";
+        return file;
+      }
+      const std::string value = TrimWs(StripInlineComment(t.substr(eq + 1)));
+      std::vector<std::pair<std::string, std::string>>& dict = (section == "meta") ? file.meta : file.bind;
+      bool replaced = false;
+      for (auto& kv : dict) {
+        if (kv.first == key) {
+          file.diag.push_back("第 " + std::to_string(line_no) + " 行：[" + section + "] 键 `" + key +
+                              "` 重复（后值覆盖前值）");
+          kv.second = value;
+          replaced = true;
+          break;
+        }
+      }
+      if (!replaced) dict.emplace_back(key, value);
+      continue;
+    }
+
+    if (section == "table") {   // 每行 = 一条歌词；`|` 分列（无 `|` 时 TAB）；首列 = 歌词
+      std::vector<std::string> cols;
+      const char sep = t.find('|') != std::string::npos ? '|' : '\t';
+      size_t p = 0;
+      while (true) {
+        const size_t at = t.find(sep, p);
+        cols.push_back(TrimWs(at == std::string::npos ? t.substr(p) : t.substr(p, at - p)));
+        if (at == std::string::npos) break;
+        p = at + 1;
+      }
+      if (cols.empty() || cols[0].empty()) {
+        file.error = "第 " + std::to_string(line_no) + " 行：表条目的歌词列（第一列）为空：`" + t + "`";
+        return file;
+      }
+      file.lines.push_back(cols[0]);
+      continue;
+    }
+
+    file.error = "第 " + std::to_string(line_no) + " 行：内容出现在任何段落之前：`" + t +
+                 "`（应写在 [meta] / [bind] / [table] 段内）";
+    return file;
+  }
+
+  if (header_line_no < 0) {
+    file.error = "第 1 行：找不到表头行 `" + std::string(kTableMagic) + " 1`";
+    return file;
+  }
+  if (version != 1) {
+    file.error = "第 " + std::to_string(header_line_no) + " 行：表头版本不支持：`" + header +
+                 "`（本插件只认 `" + std::string(kTableMagic) + " 1`）";
+    return file;
+  }
+  file.ok = true;
+  return file;
+}
+
+std::string DescribeKv(const std::vector<std::pair<std::string, std::string>>& kv) {
+  std::string out;
+  for (size_t i = 0; i < kv.size(); ++i) {
+    if (i) out += "；";
+    out += kv[i].first + "=" + kv[i].second;
+  }
+  return out;
+}
+
+// 读 `lyrics.txt`；若首条实体行 = 新表头 ⇒ 解析 + 打印插件侧日志并返回 true（`out` = 行序）。
+// 返回 false = "不是新格式" ⇒ 交给 legacy 分支（一字未动）。
+bool TryLoadModernTableFile(std::vector<std::string>* out) {
+  const std::string path = LyricsFilePath();
+  if (path.empty()) return false;
+  std::ifstream in(path.c_str(), std::ios::binary);
+  if (!in) return false;
+  std::string raw((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  if (raw.size() >= 3 && static_cast<unsigned char>(raw[0]) == 0xEF &&
+      static_cast<unsigned char>(raw[1]) == 0xBB && static_cast<unsigned char>(raw[2]) == 0xBF) {
+    raw.erase(0, 3);
+  }
+  int version = 0;
+  std::string header;
+  if (!DetectTableHeader(raw, &version, &header)) return false;
+
+  const ModernTable table = ParseModernTable(raw, version, header);
+  if (!table.ok) {
+    LogLine("[plugin] **歌词表格式错误**（%s）：%s", path.c_str(), table.error.c_str());
+    LogLine("[plugin] ⇒ 表头 `#!oulive-table` 存在 ⇒ **不降级为 legacy**"
+            "（否则会把表头/段名当成歌词音素）；本文件**不加载表**（保留默认「a」）。");
+    return true;   // 已识别为新格式（out 留空 ⇒ 调用方用默认「a」）
+  }
+  for (const std::string& d : table.diag) LogLine("[plugin] 表文件诊断：%s", d.c_str());
+  std::string span;
+  if (!table.lines.empty()) {
+    span = "（首项「" + table.lines.front() + "」、末项「" + table.lines.back() + "」）";
+  }
+  LogLine("[plugin] 歌词表来自文件 %s 新格式 v%d：%zu 项%s ✓", path.c_str(), version,
+          table.lines.size(), span.c_str());
+  if (!table.meta.empty()) {
+    LogLine("[plugin] 表 [meta]：%s（**仅记录**，不影响运行时音源 —— R11/R-30）",
+            DescribeKv(table.meta).c_str());
+  }
+  if (!table.bind.empty()) {
+    LogLine("[plugin] 表 [bind]：已解析存储 %zu 项（**本批行为零生效**，B2 才接线 —— R2）：%s",
+            table.bind.size(), DescribeKv(table.bind).c_str());
+  }
+  *out = table.lines;
+  return true;
+}
+
 std::vector<std::string> LyricsFromEnv() {
+  // **K5 B1b**：文件首条实体行 = `#!oulive-table N` ⇒ 走新格式（自带日志；行序与引擎 TableLoader 一致）；
+  // 下方 legacy 原语句**一字未改** —— K3 P6(a)：只增行 / 分支。
+  {
+    std::vector<std::string> modern;
+    if (TryLoadModernTableFile(&modern)) {
+      // 与引擎一致：表头存在即不降级；空表（无 [table] 条目）⇒ 只有默认「a」。
+      if (modern.empty()) return std::vector<std::string>{"a"};
+      return modern;
+    }
+  }
   // **V99：文件优先** ✓✓ —— 文件存在就直接用它，环境变量完全不参与 ✓
   // （⇒ 用户环境里那张老表不会再干扰 ✓；换歌只改编 lyrics.txt ✓）
   {
