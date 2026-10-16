@@ -345,6 +345,39 @@ internal static class ReportK4a {
         return 0;
     }
 
+    /// <summary>
+    /// **K4a-2 · tension 增益重校准（1.5× → 3.0×）的 fresh 听感对照**：
+    /// 只产 tension 一对（`k4a-ab-tension3x-{neutral,tension}.wav`），供所有者**只重听这一对**
+    /// （其余三旋钮已在 K4a N6 签过）。真实音源、`tone` 与 `--k4a-ab` 同源（`ctx.Window`）、mod off。
+    /// 中性臂 = 数学恒等（零代码路径）；tension 臂 = `tension=0.90`（与 `--k4a-ab` 同档）——
+    /// 新全幅 ×3.0 ⇒ 该档最高 bin `1 + (0.9−0.5)·2·2.0 = ×2.6`（原 ×1.4）。
+    /// </summary>
+    public static int AbTension3x(Context ctx) {
+        int rate = 44100;
+        string artifacts = Path.Combine(ctx.Root, "artifacts");
+        Directory.CreateDirectory(artifacts);
+        var w = ctx.Window(rate);
+        var tension = new FeatureParams(0.90, 0.5, 1.0, 0.5);
+        var kernel = Harness.Create("harmonic", ctx.CfgFor(rate), ctx.Opt.Seed, w.Frames + 4, w.SpScale,
+            Program.CliGain, ctx.Opt.AmpConvention == "sqrt");
+        try {
+            var shaper = new FeatureShaper();
+            kernel.Reset();
+            var neutral = Harness.RenderKernel(kernel, w, rate, true, 1, null, shaper, FeatureParams.Neutral);
+            kernel.Reset();
+            var shaped = Harness.RenderKernel(kernel, w, rate, true, 1, null, shaper, tension);
+            string a = Path.Combine(artifacts, "k4a-ab-tension3x-neutral.wav");
+            string b = Path.Combine(artifacts, "k4a-ab-tension3x-tension.wav");
+            AudioIo.WriteMonoFloat(a, neutral.Samples, rate);
+            AudioIo.WriteMonoFloat(b, shaped.Samples, rate);
+            Console.WriteLine($"  tension3x: neutral={a}  tension={b}");
+        } finally {
+            kernel.Dispose();
+        }
+        Console.WriteLine("== K4a-2 tension3x AB 素材（tension=0.90 vs neutral）已生成 ==");
+        return 0;
+    }
+
     // ------------------------------------------- 裁K4a-1 §10 #2：特征层 ap dump（只增仪器）
 
     /// <summary>

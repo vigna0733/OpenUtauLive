@@ -13,7 +13,7 @@
 | K2 | [`K2-连音过渡.md`](K2-连音过渡.md) | ✅ **已通过（关闭）**：Transition.cs（feature 域 morph + oto 三字段首用——overlap/consonant/cutoff）全部落地；L1–L9 全过（L9 所有者："legato 更融合"）；补证轮（D65/D66 + 副本重建逐位 dll）全绿；deviation v17；commit `d893eb9`（K2 基线） | K1c |
 | K3 | [`K3-流式集成.md`](K3-流式集成.md) | ✅ **已通过（关闭）**（commit `955e238`）；记录层补丁 F1–F3 落地；L10 所有者"new 自然得多"= K4 切默认主证据 | K2 |
 | K3b | [`K3b-实时连音.md`](K3b-实时连音.md) | ✅ **已通过（关闭）**：T12-160 定案（commit `8bb336e`）+ K3bp-2 修复" A#5→G#5 衔接爆音"（commit `afe94a3`，D100 清音帧守卫）；fl-deploy 已刷至修复版 | K4 |
-| K4a | [`K4a-四参数映射.md`](K4a-四参数映射.md) | 🔄 **终审后补证轮进行中**：终审通过 N1/N3/N4/N5/⑦ 与三方向，唯 **breathiness 中段无响应+端点整音清音化**（N2 该行未过）→ 特征层 ap dump 对比（(a) shaper bug vs (b) pyin 灵敏度）修复/改口径中；K3b 状态矛盾已裁定关闭（§15 取代声明） | K4 |
+| K4a | [`K4a-四参数映射.md`](K4a-四参数映射.md) | 🔄 **N6 收口中**：三旋钮（气声/浊音/性别）可听 ✅；**tension 不可闻** → 增益重校准轮（1.5×→3.0×全幅，中性恒等锚不动）后 fresh AB 一对（`k4a-ab-tension3x-*`）供你重听一次 | K3b |
 
 | K4 | [`K4-默认切换与真机验证.md`](K4-默认切换与真机验证.md) | ✅ **已通过（关闭）**：R11 三门 ✓ → 阶段 B 微轮：缺省=new（未设即 new）；回退=`OULIVE_SYNTHK=classic`（逐位锚）；未知值防呆；R1-c/R2-new/①②③ 矩阵全绿；**双态部署包已刷至 K4 版本，等你复制进 CLAP 目录生效**；commit `bc63f4e` | K3 |
 ## 派发流程（一句话版）

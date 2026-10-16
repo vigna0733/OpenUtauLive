@@ -47,7 +47,7 @@ public readonly struct FeatureParams {
 /// 四个映射（初案，方向必须可量测；判据 = `docs/06` §4 表）：
 /// <list type="bullet">
 /// <item><c>tension</c>：sp **亮度增益** —— 逐 bin 增益 <c>g(u) = 1 + (t−0.5)·2·<see cref="TensionHighGain"/>·u</c>，
-///   <c>u = b/(N−1)</c>（低频 1×、向高频单调抬到 ×1.5）。tension 0.5 ⇒ 全 1×（恒等）。</item>
+///   <c>u = b/(N−1)</c>（低频 1×、向高频单调抬到全幅 **×3.0**；K4a-2 重校准，原 ×1.5）。tension 0.5 ⇒ 全 1×（恒等）。</item>
 /// <item><c>breathiness</c>：**ap 加法** <c>ap ← clamp(ap + <see cref="BreathApMax"/>·2·(br−0.5), 0, <see cref="ApCeiling"/>)</c>
 ///   （br 0.5 ⇒ 0）。方向：br↑ ⇒ ap↑ ⇒ 噪声↑。</item>
 /// <item><c>voicing</c>：**谐波/噪声比缩放** —— 谐波路功率 ×<c>kv</c>、噪声路功率 ×<c>(1 + (1−kv)·<see cref="VoicingNoiseMirror"/>)</c>
@@ -68,8 +68,10 @@ public readonly struct FeatureParams {
 /// 与 <see cref="SustainModulator"/> 同一契约（返回对象的 Sp 指向类内行池）。
 /// </summary>
 public sealed class FeatureShaper {
-    /// <summary>tension = 1.0 时**最高 bin** 的额外功率增益（⇒ 顶到 ×1.5）。</summary>
-    public const double TensionHighGain = 0.5;
+    /// <summary>tension = 1.0 时**最高 bin** 的**额外**功率增益（<c>2.0</c> ⇒ 全幅顶到 <c>1 + 2.0 = ×3.0</c>）。
+    /// **K4a-2 重校准**（所有者 N6 听感：tension 不可闻）：原 <c>0.5</c>（×1.5）→ <c>2.0</c>（×3.0）；
+    /// 曲线**形状语义不变**（线性低频 1×）、仅缩放 full-scale 值；中性 0.5 ⇒ 全 1×（与常数无关 ⇒ 恒等不受影响）。</summary>
+    public const double TensionHighGain = 2.0;
     /// <summary>breathiness 的 ap 加法系数上界（任务书 §1：w ≤ 0.25；此处 w = 该值 × 2 归一到 ±1）。</summary>
     public const double BreathApMax = 0.25;
     /// <summary>voicing 噪声侧"对称反转"系数（噪声 ×(1 + (1−kv)·该值)；=1 ⇒ ×(2−kv)）。</summary>
@@ -127,8 +129,8 @@ public sealed class FeatureShaper {
         double s = 1.0 + GenderShiftMax * (0.5 - gender);
         double genderScale = 1.0 / s;
         bool genderIdentity = s == 1.0;      // s==1 时重采样逐位恒等（frac=0）⇒ 可跳过读邻居
-        // tension：低频 1× → 高频 ×(1 + TensionHighGain)。
-        double tensionScale = (tension - 0.5) * 2.0 * TensionHighGain;   // ±0.5
+        // tension：低频 1× → 高频 ×(1 + TensionHighGain)（= ×3.0；中性 0.5 ⇒ 全 1× 恒等）。
+        double tensionScale = (tension - 0.5) * 2.0 * TensionHighGain;   // ±2.0
         double invDenom = spSize > 1 ? 1.0 / (spSize - 1) : 0.0;
         // breathiness：ap 加法（br 0.5 ⇒ 0）。
         double apAdd = BreathApMax * (breath - 0.5) * 2.0;               // ±0.25

@@ -3644,3 +3644,91 @@ dotnet run --project tools\OuLive.SynthSpike -c Release --no-build -- --voiceban
 **D108** **breathiness 补证路径登记（裁K4a-1 §10 #2）**：N2/breathiness 判据由"输出重分析 ap"改为"**特征层 ap**"（`FeatureShaper` 写进 `PFrame.Ap` 的值；仪器 `--k4a-dump-frame-ap`）。**证据**：特征层 ap 五档单调（0→0.0064→0.1314→0.2564，逐项 = clamp(输入 ap + 0.25·2·(br−0.5))），而输出 pyin/WORLD ap 在弱非周期混合能量下失效（br=0.75 读不出、br=1.0 判全清音）⇒ 判 **(b) 输出分析估计失效**，shaper 公式**无 bug**（未改）。**br=1.0 端点脚注**：工程 ap 上界 0.256 « 1.0，输出 `f0=0/ap=1.0` 属 **pyin 灵敏度**、**非** w ≤ 0.25 违约（w 是加法系数上界，非目标 ap）。**D105 在 v25 保留、一字不动**（承接 v18…v25）。
 
 **命令 / 产物**：特征层 dump `--k4a-dump-frame-ap`（真实 `artifacts/k4a-br-frame-ap.csv` / 合成 `artifacts/k4a-br-frame-ap-synth.csv`、日志 `k4a-br-frame-ap*-log.txt`）；N1/N2 `--k4a-report`（`k4a-{instrument,real}-report.md`）；N1 引擎锚 `artifacts/k4a-{eng-off,eng-d4,classic,eng-explicit-neutral}.wav`（float/wav16 data sha）；回归 `artifacts/k4a-reg-*.txt`。**`artifacts/k4a-report.md` 主报告同步 v26（§9）。**
+
+---
+
+## V116 · K4a-2 tension 增益重校准（全幅 1.5× → 3.0×）：N1 全锚重跑 + N2 数字对照 —— **未达 8% ⇒ 停下报告**
+
+**依据**：所有者 N6 听感终裁（本仓库 K4a 通关记录 V114/V115 之后）：**breathiness / voicing / gender 可闻 ✅；`tension` 不可闻**（与仪器一致：第一轮 `tension=1.0` 仅 **0.4%** 谱重心位移）。本轮 = tension 映射**增益重校准**（tension 全幅 **1.5× → 3.0×**）；**中性恒等锚基线不因系数变化被打破**。基线 = HEAD **`0002295`**（K4a 已入库）。三军规沿用：① 中性恒等（一票否决）；② 特征域零触碰（kernels/Dsp/Modulator/Transition）；③ classic 全零 diff。
+
+### 步骤 1 · 变更（`engine/OuLive.Synth/FeatureShaper.cs`，唯一源码改动；只缩放 full-scale 值）
+
+- 常数 **`TensionHighGain` 0.5 → 2.0**（⇒ 全幅 = `1 + 2.0 = ×3.0`；原 ×1.5）。曲线**形状语义不变**：`g(u) = 1 + (t−0.5)·2·TensionHighGain·u`（低频 1×、线性抬到最高 bin 全幅；mid-point 照原插值）。
+- **中性 `tension=0.5` 仍是数学恒等**：`tensionScale = (0.5−0.5)·… = 0`（与常数无关）＋ `FeatureParams.IsNeutral` 零代码路径直返。**系数只作用于 tension > 0.5 的上抬与 < 0.5 的下压。**
+- **现状说明（曲线形状语义，登记 D109）**：原实现即 **双侧对称**（≥0.5 上抬、<0.5 下压），**非单侧**；本轮只缩放 full-scale ⇒ 两端 **|±| 对称拉伸**：`tension=1.0` 最高 bin ×3.0；`tension=0.0` 最高 bin `1−2.0=−1` ⇒ 上游 `sp` 截 0（上半频轴归零）。**不改曲线形状语义**（只缩放 full-scale 值）。
+
+### 步骤 2 · N1 · 中性恒等（一票否决）重跑 —— ✅ 全锚逐位不变（新构建）
+
+命令同 V114/V115：尖峰 `--voicebank testdata\synth-voicebank --lyric a --synth harmonic --k4a-report`（→ `artifacts/k4a-instrument-report.md`）；引擎离线 `--render-range …`（new：`--length 1500 --note 55:0:1500 --format float --no-release --at 0 --gain 1`；classic：`--length 3000 --note 55:200:1500`，wav16 data）。
+
+| # | 锚 | 记录值 | 重跑值（新构建） | 判定 |
+|---|---|---|---|---|
+| 1 | 单音 harmonic mod off | `b2159cc80073…63fa` | `b2159cc80073…63fa` | ✅ 逐位 |
+| 2 | 单音 harmonic mod d0.6 | `1de29ce4d253…c628` | `1de29ce4d253…c628` | ✅ 逐位 |
+| 3 | 单音 harmonic mod d4 | `17e20a084896…df26` | `17e20a084896…df26` | ✅ 逐位 |
+| 4 | 单音 pulse whole | `aa95c843916f…7918` | `aa95c843916f…7918` | ✅ 逐位 |
+| 5 | legato 67,62,60 off | `5c62fc07312a…1748` | `5c62fc07312a…1748` | ✅ 逐位 |
+| 6 | legato 67,62,60 d4 | `ef95fffb0927…c852` | `ef95fffb0927…c852` | ✅ 逐位 |
+| 7 | 引擎离线 new mod off（float data） | `b2159cc8…63fa` | `b2159cc8…63fa` | ✅ 逐位 |
+| 8 | 引擎离线 new mod d4（float data） | `17e20a08…df26` | `17e20a08…df26` | ✅ 逐位 |
+| 9 | 引擎离线 classic（wav16 data） | `ecd3baee…301b` | `ecd3baee…301b` | ✅ 逐位 |
+| — | 引擎离线 new + 显式中性 `OULIVE_PARAMS` | `b2159cc8…63fa` | `b2159cc8…63fa` | ✅ 逐位 |
+
+> 9 组锚（6 尖峰 + 3 引擎）+ 1 显式中性核对行**全绿**。源码改动只在 tension 通道（中性 ⇒ `tensionScale=0` 恒等）⇒ 锚集逐位为构造必然，仍**实测复核**。
+
+### 步骤 3 · N2 · tension 数字对照（真实音源 `重音テト単独音`；mod off；`artifacts/k4a-real-report.md`）
+
+| 档 | 谱重心 Hz（原 1.5×） | 谱重心 Hz（新 3.0×） | 最高-bin 全幅增益（原 → 新） |
+|---|---|---|---|
+| 0.0 | 1159.0 | 1151.0 | ×0.5 → 截 0 |
+| 0.5（中性） | 1161.3 | 1161.3 | 1×（不变，恒等） |
+| 0.75 | 1162.5 | 1165.7 | ×1.25 → ×2.0 |
+| 1.0 | 1163.6 | 1169.6 | ×1.5 → ×3.0 |
+
+- **谱重心位移（`tension=1.0` vs `0.0`，÷neutral）**：原 **0.396%** → 新 **1.602%**（≈ **4.0×**；与增益 4× 呈线性）。
+- 合成源同表（`artifacts/k4a-instrument-report.md`）：877.5→881.1（原，**0.409%**）→ 871.4→886.0（新，**1.660%**）。
+
+### 判定：❌ **未达 8%（停下报告）**
+
+- 目标（像 gender 那样可闻的重心差）：`tension=1.0` **≥ 8%**（gender 实测位移 **12.6%**）。**新值仅 1.602%** « 8% ⇒ 未达标。
+- 按派发条款**停下报告**：数值层约束需发布方裁决 —— **(a) 曲线形状不对**（需非线性/更陡的高频倾斜或不同频带加权，而 3.0× 线性全幅的 4× 提升只换来 4× = 1.6% 位移），还是 **(b) 语义非谱域**（核内增益口径使输入 `sp` 倾斜在输出谱重心上大幅衰减）。**本轮不擅自改曲线形状**；只交付既定 3.0× 重校准与其数字。
+
+### 步骤 4 · fresh AB 素材（所有者只重听这一对）
+
+新仪器 `--k4a-ab-tension3x`（`ReportK4a.AbTension3x`；只产 tension 一对；真实音源、`tone` 同 `--k4a-ab`、mod off）→ `artifacts/k4a-ab-tension3x-{neutral,tension}.wav`（tension=0.90 档；新全幅 ⇒ 最高 bin ×2.6，原 ×1.4；各 1500 ms，**建议试听延音段 800–1500 ms**）：
+
+| 文件 | 大小 | sha256 |
+|---|---|---|
+| `k4a-ab-tension3x-neutral.wav` | 264 644 B | `249a521e9e819df3a30142ca2a23d71372a339b853cde81453fa69407028acf9` |
+| `k4a-ab-tension3x-tension.wav` | 264 644 B | `d33eab7daf7db7f5274f44610922f2e4dd3176e5b15871ce6a72096df157bebe` |
+
+### 步骤 5 · 回归四连 + 既有锚集 —— ✅ 全绿
+
+| 检查 | 结果 |
+|---|---|
+| `dotnet build OpenUtauLive.slnx -c Release` | 0 错误 |
+| `scripts/verify-abi.ps1` | exit 0，**25 项全部一致**（`artifacts/k4a-reg-abi.txt`） |
+| `scripts/cross-lang-check.ps1` | exit 0，跨语言端到端通过（`artifacts/k4a-reg-crosslang.txt`） |
+| engine `--selftest` classic / new-real-time(512) | 双「自检通过」、**欠载 0**（峰值 0.2804 / 0.1377；`artifacts/k4a-reg-selftest-{classic,new}.txt`） |
+| `--k3b-report`（B1 8/8 + B1b） | exit 0，逐位相等（`artifacts/k4a-reg-k3b.txt`） |
+| `--assert-equal` / `--assert-reset` | `b2159cc8…63fa` / `342fca46…` ✅（`artifacts/k4a-reg-{aeq,areset}.txt`） |
+| N1 锚集（含 pulse/legato/classic） | ✅ 逐位（步骤 2 表） |
+
+**红线**：`git diff HEAD -- shared/ plugin/ docs/10-新合成核设计.md docs/11-新引擎协作流程.md` ⇒ **空**；`Modulator.cs`/`HarmonicKernel.cs`/`PulseKernel.cs`/`Dsp.cs`/`Transition.cs`/`SynthKernel.cs` ⇒ **零 diff**；classic 零 diff。
+
+### 构建指纹（`dotnet build OpenUtauLive.slnx -c Release`，0 错误）与 FL 部署刷新
+
+| 程序集 | 时间 | 大小 | sha256（前 16） | vs V115 |
+|---|---|---|---|---|
+| `OuLive.Synth.dll` | 2026-10-16 12:43:40 | 38 400 B | `9a49c26dd00d3616` | **变（tension 全幅 0.5→2.0）** |
+| `OuLive.Render.dll` | 2026-10-16 12:43:41 | 70 144 B | `efa8a37500c7ed32` | 变（依赖 Synth 重建；源码零 diff） |
+| `OuLive.Engine.dll` | 2026-10-16 12:43:42 | 111 616 B | `5e83db0c16efb398` | 变（依赖重建；源码零 diff） |
+| `OuLive.SynthSpike.dll` | 2026-10-16 12:43:42 | 419 840 B | `8ee0a463b269de9e` | 变（+tension3x AB 仪器） |
+
+**FL 部署刷新**：`artifacts/fl-deploy/` 用**本构建输出**整体刷新（8 个 .NET 产物 + `ou_live_clap.clap` 未变 `0195e5be2297…`）；所有者复制到 CLAP 目录即可。清单见 `artifacts/k4a-report.md` §15。
+
+### B5 ✓（只加）：偏差表 v26 → **v27**（D109）
+
+**D109** **tension 增益重校准**：**原因 = 所有者 N6 听感终裁 `tension` 不可闻**（与仪器一致：原 `tension=1.0` 仅 0.4% 谱重心位移）。**变更 = 全幅 1.5× → 3.0×**（`TensionHighGain 0.5 → 2.0`）。**锚位不变**：`tension=0.5` 恒等、曲线形状/中性点 1× 不动，只缩放 full-scale ⇒ 两端 |±| 对称拉伸。**登记现状**：原实现为**双侧对称**（非单侧）。**实测**：真实源重心位移 **0.396% → 1.602%**（≈4×，与增益线性），**仍未达 8% 目标 ⇒ 停下报告**（待发布方裁决「曲线形状不对」vs「语义非谱域」）。**D108 等历史条目一字不动**（承接 v18…v26）。
+
+**命令 / 产物**：N1/N2 `--k4a-report`（`k4a-{instrument,real}-report.md`、`k4a-{instrument,real}-log.txt`）；N1 引擎锚 `artifacts/k4a-{eng-off,eng-d4,classic,eng-explicit-neutral}.wav`；fresh AB `--k4a-ab-tension3x`（`k4a-ab-tension3x-*.wav`）；回归 `artifacts/k4a-reg-*.txt`；**`artifacts/k4a-report.md` 主报告同步 v27（§15）**；`artifacts/fl-deploy/` 整体刷新。

@@ -156,6 +156,9 @@ internal sealed class Options {
     public bool K4aReport;
     /// <summary>`--k4a-ab`：生成"四参数各一 vs neutral"的成对听感素材（N6；只产素材，听感归所有者）。</summary>
     public bool K4aAb;
+    /// <summary>`--k4a-ab-tension3x`：**K4a-2 重校准**的 fresh 听感对照（只产 tension 一对；
+    /// 文件 `k4a-ab-tension3x-{neutral,tension}.wav`；真实音源、tone 同 `--k4a-ab`、mod off）。</summary>
+    public bool K4aAbTension3x;
     /// <summary>`--k4a-dump-frame-ap &lt;out-csv&gt;`：**breathiness 的 PFrame 特征层 dump**（裁K4a-1 §10 #2）。
     /// 在 Shaper 之后、核 `Push` 之前逐帧读 `PFrame.Ap` ⇒ **不依赖输出 pyin/ap 估计**（R-31/D105 教训）。
     /// 同场附 `tension/gender/voicing` 对照行（证明 ap 只被 ap 通道改变）。</summary>
@@ -237,6 +240,7 @@ public static class Program {
         if (_opt.K3bReport) return ReportK3b.Run(ctx);
         if (_opt.K4aReport) return ReportK4a.Run(ctx);
         if (_opt.K4aAb) return ReportK4a.Ab(ctx);
+        if (_opt.K4aAbTension3x) return ReportK4a.AbTension3x(ctx);
         if (_opt.K4aDumpFrameAp != null) return ReportK4a.DumpFrameAp(ctx);
         return SingleRun(ctx);
     }
@@ -394,6 +398,7 @@ public static class Program {
                 case "--params": o.FeatureParams = ParseFeatureParams(Value("--params") ?? ""); o.ParamsSet = true; break;
                 case "--k4a-report": o.K4aReport = true; break;
                 case "--k4a-ab": o.K4aAb = true; break;
+                case "--k4a-ab-tension3x": o.K4aAbTension3x = true; break;
                 case "--k4a-dump-frame-ap": o.K4aDumpFrameAp = Value("--k4a-dump-frame-ap"); break;
                 case "--k3b-step": {
                     int at0 = Array.IndexOf(args, "--k3b-step");
@@ -417,7 +422,7 @@ public static class Program {
         }
         if (!o.Help && !o.Report && !o.ListAliases && !o.K1Report && !o.K1Ab && !o.K1Stats && !o.K1Ladder && !o.K1cProbe
             && !o.K1cContinuity && !o.K2Report && !o.K2Ab && !o.K3DriverSelfTest && !o.K3bReport && !o.K3bLive
-            && !o.K4aReport && !o.K4aAb && o.K4aDumpFrameAp == null
+            && !o.K4aReport && !o.K4aAb && !o.K4aAbTension3x && o.K4aDumpFrameAp == null
             && o.Legato == null && o.ConvertStereoIn == null && o.K3bStepA == null && o.K3bpNotes == null) {
             if (o.Synth is not ("classic" or "pulse" or "harmonic")) {
                 throw new ArgumentException("必须指定 --synth {classic,pulse,harmonic}");
@@ -530,6 +535,7 @@ public static class Program {
           --params "tension=..,breathiness=..,voicing=..,gender=.."  K4a：四参数初值（0..1；不传 = 中性 ⇒ 零代码路径）
           --k4a-report           K4a：N1（中性恒等 sha 锚表）+ N2（四参数方向量测矩阵，真实音源）
           --k4a-ab               K4a：生成"四参数各一 vs neutral"成对听感素材（N6）
+          --k4a-ab-tension3x     K4a-2：生成 tension 重校准 fresh 对照 k4a-ab-tension3x-{neutral,tension}.wav（真实音源，mod off）
           --k4a-dump-frame-ap <out-csv>  K4a（裁K4a-1）：breathiness 五档的 **PFrame 特征层 ap dump**（Shaper 后 / Push 前；不依赖输出分析）+ tension/gender/voicing 对照行
           --k1-ladder-alt-voicebank <dir>   爬梯报告一并测量的第二音源目录（默认不测）
           --k1-ladder-alt-lyric <别名>      第二音源别名
