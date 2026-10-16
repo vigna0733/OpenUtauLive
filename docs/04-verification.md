@@ -4254,10 +4254,11 @@ dotnet run --project tools\OuLive.SynthSpike -c Release --no-build -- --voiceban
 
 §0 结论第 3 条（`selftest 双态 0` 限定为单次 reg 值）、§5 锚表 `--selftest` 行、**§5 实时噪声注（原文"6 连跑 0 欠载"改判 5/6 失败 + 10 连跑新数据 + 定性 (a)）**、§8 标题（B4 已入库 `3f0c2ad`）、§9.5（同步更正）；原文一律保留、不删。主报告落 `artifacts/k5b4b-report.md`。
 
-### B5 ✓（只加）：偏差表 v32 → **v33**（D121–D122）
+### B5 ✓（只加）：偏差表 v32 → **v33**（D121–D123）
 
 **D121** **B4 selftest 登记不实的更正与定性结论**：B4 报告与 commit message 称"`--selftest`(new) 6 连跑 0 欠载"**不实**——raw `artifacts/k5b4-selftest-new-r1…r6.txt` 实为 **5 败 / 1 过**（恒 `pos=1024`）；B4b **10 跑 = 2 败 8 过**、classic 3 跑 0 败、引擎 **B3→B4 逐位零 diff** ⇒ 定性 **(a) 环境依赖抖动**（病灶位置由单音自检结构固定，非确定性）。证据 raw：`artifacts/k5b4-selftest-new-r1…r6.txt`、`artifacts/k5b4b-selftest-{new,classic}-r*.txt`、`artifacts/k5b4b-matrix.txt`。classic 锚 `ecd3baee…301b` 已补原始证据 `artifacts/k5b4b-classic-anchor.txt`（MATCH=True，未漂移）。
 **D122** **验收 raw 强制留存规约**：凡"**通过 / 欠载 0 / 逐位相等**"等验收声明，**必须可指到具体 raw 文件路径**（命令 stdout/stderr 落盘的原始产物）；引用**未落盘**的脚本输出（如 B4 的 `k5b4-st.ps1` stdout）**不得**作为通过证据。
 > D119/D120 等历史条目一字不动（承接 v18…v32）。
+**D123** **K5 收官注记（B4b 复审三条随关单收尾，发布方）**：① `k5b4-report.md` 的更正为"原句保留 + 行内 `[B4b 修正]` 标注"的**原地改写两行**（非纯追加；原件可由 `artifacts/k5b4b-b4report-orig.md` 还原，追溯不受影响——"追加式更正"此后指此形式）；② `artifacts/` 为 `.gitignore` 内 ⇒ raw 仅**本机留存**，D122 的"可指 raw 路径"为**本机路径级**可复现（raw 入库不属既有约定，非本轮引入）；③ K5 状态板落板 **已通过（关闭）**（B1 `7be8cd0` → B1b `580ebec` → B2 `88b2cfc` → B3 `ce8186b` → B4 `3f0c2ad` → B4b `0b22fb7`）；fl-deploy 刷新至 B1b clap + B3 链引擎（部署件为机本 stage，不入 git）。遗留池：K3b-2（暂缓）、K5b-1（热载入/多脚本）、**K5b-2（重载背景首音首块边缘竞态——D121 定性 (a)，owner 实弹观测立项）**、可选 24h soak。
 
 **命令 / 产物**：修正报告 `artifacts/k5b4b-report.md`；实验脚本 `artifacts/k5b4b-run.ps1`；矩阵 `artifacts/k5b4b-matrix.txt`；机器上下文 `artifacts/k5b4b-machine-context.txt`；new 10 run + classic 3 run raw `artifacts/k5b4b-selftest-{new,classic}-r*.txt`；classic 锚 `artifacts/k5b4b-classic-anchor.txt` + `artifacts/k5b4b-classic.wav`；B4 报告更正件 `artifacts/k5b4-report.md`（含 **偏差表 v33**）。
