@@ -1,0 +1,76 @@
+# K6-插件 UI（需求设计轮 → S1 可见性尖峰 → 实现轮）
+
+状态：**已发布（设计轮阶段）**
+依据：**所有者需求（2026-10-16）**："插件需要UI"。
+前置全关：K0–K4a + K5（基线 commit `b2b8182`）。
+
+---
+
+## 1. 需求转译（发布方起草，供设计轮对照盘点）
+
+| 需求点 | 转译 |
+|---|---|
+| 插件需要 UI | 当前插件是 **headless CLAP**（plugin.cpp 无 clap_gui 扩展）——FL 里只有一个"无界面"占位。要一个** !***可见窗口 !*** |
+| 之前说过"不写 UI，别许诺" | 那是 K5-F3 的**编辑工具**边界（防止 F3 变成 UI 工程）；**所有者现在明确翻案**——UI 正式立项 K6 |
+| 开放式接口的第四表面 | 文件（lyrics.txt）+ MIDI（CC/Note）仍是**真值来源**；UI 是第三个控制表面 + 呈现层，**不锁死外部编辑** |
+| **"最好能兼容各个 daw"（2026-10-16 追加）** | UI 与分发形态按**跨宿主**设计：① CLAP GUI win32 嵌入（REAPER/Bitwig 等通用）② FL 特例（其 CLAP 路线待盘点）③ **D 方案新增**：官方 `free-audio/clap-wrapper` 把现有插件核包成 **VST3**（Ableton 等不吃 CLAP 的 DAW 直接可用），AU 为 macOS 远期。验收含**多 DAW 冒烟矩阵**（FL 主 + 免费 DAW 副测） |
+
+## 2. 设计轮必查盘点项（带证据）
+
+1. **插件现状**：plugin.cpp 入口/扩展声明一无 GUI（`rg clap_plugin_gui plugin/` 应 0 命中）；主线程结构（process/audio 线程 vs 缺少 UI 线程）；现有 40 处 CC 相关代码的可复用面；
+2. ** Host 行为**：**FL Studio 的 CLAP 宿主支持**——headless CLAP 在 FL 里=无 editor/占位？FL 对 `clap/gui/win32`（HWND 嵌入）的支持现状（查 Image-Line 官方 changelog / forum 证据；FL 21.2+ 的 CLAP 支持走 bridge 还是 native）；**这是 A 方案可行性的关**；
+3. **CLAP GUI API**：clap_host/gui 扩展回调表（与 clap_entry 的 PORTABILITY——win32 extension 在 FL 的窗口裁剪 DPI 行为；resize 扩展有无支持）；
+4. **引擎/音路零共线**：UI 线程**不得**触碰 audio 线程与 ring（事件只走既有 control-plane 通道：CC 已有路径 / setLyrics；新 UI 控制要是复用 CC 映射=零新增音路通道——**优先零 diff 于音路**）；
+5. **候选技术形态**（设计轮三形式草案）：
+   - **A：CLAP clap/gui/win32 原生 HWND**——轻（raw Win32 API / 或最小 hw controls）；FL 原生嵌入（若 S2 盘点支持）；
+   - **B：窗口 + 绘制库**（Dear ImGui / GDI+ 自绘）——观感好但包体/线程复杂度高；
+   - **C：外部面板 exe**（独立窗口进程，走 control-plane）——不碰 plugin 代码但"多一个窗口进程"体验差；**默认不推**；
+   - **D：clap-wrapper 双形态分发**（CLAP 原生 + wrapper 出 VST3）——**跨 DAW 兼容的正解**：同一插件核（plugin.cpp/config 不动或最少动），wrapper 编译出 VST3 版本；代价=加一个 wrapper 构建目标 + VST3 SDK 依赖；设计轮盘 compatible-worth（wrapper 活跃度/许可/构建集成成本）；
+6. **DAW 兼容矩阵**（实现轮验收用）：FL（主力，人工实测）+ 免费侧副测（REAPER 可不限时试用/Bitwig 30 天试用等——挑 1–2 个代表）；每格="装载/出声/UI 出现/关闭无泄漏"四查；**矩阵在 MVP 之外逐 DAW 渐进**，不以"全 DAW 全绿"为 MVP 门；
+7. **S1 可见性尖峰**（实现轮第一件）：最小 GUI clap（一个静态 HWND 子窗 + 标题），**只在 FL 里"看得见关得上"**——触发 K6 的"结构变更先尖峰"门。设计轮只出 spike 方案，不写码；若采纳 D 方案，S1 平行做 **VST3 wrapper 可见性尖峰**（wrapper 出包能被非 CLAP DAW 加载）。
+
+## 3. UI 控件建议清单（设计轮按盘点改写）
+
+| 控件 | 数据源 | 控制去向 |
+|---|---|---|
+| 四旋钮（tension/breathiness/voicing/gender） | 当前 CC 1/11/2/4 值 | 发等效 CC 事件（**复用既有映射，零新增**） |
+| 状态显示（synth= new/classic、引擎在线、ring 健康） | 引擎日志/心跳（新增查询通道？——设计轮判"最小化新增"） | 无（只读） |
+| 歌词表显示/点选（K5 B2 下标选择器可视化） | lyric 表（引擎已推） | 发 CC 下标事件（同 B2 通道） |
+
+## 4. 边界
+
+- **thin plugin 原则不变**：UI 逻辑在 C++ 侧、引擎进程 GUI-free；
+- **音路锚全保**：classic 波形锚与新核锚（abi 25/25 / k3b 8/8 / k4a 两源 / ecd3baee）在实现轮 landing 后**全量重跑**；
+- **失效安全**：UI 线程异常被捕获**不得拖拽 audio**（V66 精神）；窗口关闭 = 释放（GDI 泄漏=审计项）；
+- **entry 分支纪律**：K3 P6 风格——新 UI 分支 + 新源文件，legacy/无 GUI 行为路径**原语句不动**；
+- 设计轮**零代码**（同 K5 设计轮边界）；主报告 `artifacts/k6-design-proposal.md`。
+
+## 5. 设计轮交付
+
+1. 盘点表（§2 逐项"是/否/半是"+证据）；
+2. 三形式方案对照表 + **发布方推荐**；
+3. 控件 P 列表（MVP vs v2 分层；每条标注"零新增音路"或"新增通道"）；
+4. S1 spike 方案（检查表：FL 里"窗口出现+不崩+造成 0 音路 diff"）；
+5. **需所有者裁定的问题清单**（A/B/C 选型、控件取舍、外观层级）；
+6. 实现批拆分与预算。
+
+---
+
+## 15. 发布方裁K6-设计轮（2026-10-16，采设计轮推荐默认 + 所有者"兼容各 DAW"已定基）
+
+| # | 裁定 |
+|---|---|
+| Q1 | **采 A（原生 HWND）**——零第三方依赖、插件核保持薄；B/C/D 之外留作未来叠加 |
+| Q11 | **采 A+D**：A 先落（MVP），D（clap-wrapper → VST3）为分发层，**S1-VST3 尖峰在 S1-GUI 通过后**开批（避免双风险并发调试）|
+| Q15 | **采 thin 形态**（不重构 plugin.cpp；.vst3 与同源 .clap 成对部署）|
+| Q13/Q14 | **FetchContent 或子模块钉 tag `v0.16.0`**；**许可证口径（MIT vs 旧 README GPL3 历史）owner 复核后**才进依赖|
+| Q16 | **参数 ID 0..4 钉死**（CLAP params.h 恒定规则）；VST3 态加"存工程重开"回归项（U-10）|
+| Q2 | MVP 控件 = **四旋钮 + 状态显示**；歌词点选排 S4 批 |
+| Q5 | **UI 只读**：不写歌词文件/不热载（R-30 精神 + CLAP 目录管理员保护区）|
+| Q4 | 状态显示 MVP = 插件自持值（kCcMap/引擎在线心跳）；高级快照块接线不进 MVP |
+| Q3/Q7 | 外观由 owner 看截图判；嵌入 vs 浮窗由 **S1 实测定**（U1 未查证项）|
+| Q17 | **暂不签名**（无证书；登记 OB-12 SmartScreen 零信誉注记）|
+| Q12 | DAW 矩阵 MVP = **FL + REAPER**（后者一个宿主测 CLAP/VST3 双态）；其余逐 DAW 渐进|
+
+
+**⇒ S1-GUI 尖峰批立刻派发**；S1-VST3（wrapper）批随后。owner 可随时否决任一条（主流水线照转）。
