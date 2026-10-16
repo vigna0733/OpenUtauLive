@@ -4262,3 +4262,102 @@ dotnet run --project tools\OuLive.SynthSpike -c Release --no-build -- --voiceban
 **D123** **K5 收官注记（B4b 复审三条随关单收尾，发布方）**：① `k5b4-report.md` 的更正为"原句保留 + 行内 `[B4b 修正]` 标注"的**原地改写两行**（非纯追加；原件可由 `artifacts/k5b4b-b4report-orig.md` 还原，追溯不受影响——"追加式更正"此后指此形式）；② `artifacts/` 为 `.gitignore` 内 ⇒ raw 仅**本机留存**，D122 的"可指 raw 路径"为**本机路径级**可复现（raw 入库不属既有约定，非本轮引入）；③ K5 状态板落板 **已通过（关闭）**（B1 `7be8cd0` → B1b `580ebec` → B2 `88b2cfc` → B3 `ce8186b` → B4 `3f0c2ad` → B4b `0b22fb7`）；fl-deploy 刷新至 B1b clap + B3 链引擎（部署件为机本 stage，不入 git）。遗留池：K3b-2（暂缓）、K5b-1（热载入/多脚本）、**K5b-2（重载背景首音首块边缘竞态——D121 定性 (a)，owner 实弹观测立项）**、可选 24h soak。
 
 **命令 / 产物**：修正报告 `artifacts/k5b4b-report.md`；实验脚本 `artifacts/k5b4b-run.ps1`；矩阵 `artifacts/k5b4b-matrix.txt`；机器上下文 `artifacts/k5b4b-machine-context.txt`；new 10 run + classic 3 run raw `artifacts/k5b4b-selftest-{new,classic}-r*.txt`；classic 锚 `artifacts/k5b4b-classic-anchor.txt` + `artifacts/k5b4b-classic.wav`；B4 报告更正件 `artifacts/k5b4-report.md`（含 **偏差表 v33**）。
+
+---
+
+## V123 · K6 S1-GUI：`clap.gui` 扩展 + 最小可见窗口尖峰（**原生 Win32 HWND**；UI 只读）—— **S1 可见性尖峰批**
+
+**依据**：`tasks/K6-插件UI.md` §15 裁定（**Q1=A 原生 HWND** / **Q5 UI 只读** / **Q7 嵌入 vs 浮窗由 S1 实测定**）+ 设计轮报告 `artifacts/k6-design-proposal.md` §6（S1 spike）。基线 HEAD `12a1a7c`（K6 设计轮收官）。**本轮 = S1 可见性尖峰**（"结构变更先尖峰"门）；**控件批（S2）/状态批（S3）/点选批（S4）不在本轮**；`S1-VST3`（clap-wrapper）批未开。
+
+### 边界（本轮红线自查）
+
+- `plugin/` 内**只有 3 处改动**：新文件 `plugin/src/gui/plugin_gui.{h,cpp}` + `plugin/src/plugin.cpp`（**只增 18 行**：include / 成员 / 桥 / 扩展分支 / destroy 兜底）+ `plugin/CMakeLists.txt`（**改 1 行**）。
+- **legacy / 无 GUI 行为路径原语句不动**（K3-P6 纪律；`git diff -- plugin/src/plugin.cpp` 全为 `+` 行）；**参数表 / 参数 ID 零变化**（VST3 分发 Q16 预埋）。
+- **UI 只读**（Q5）：窗口**不接任何 CC / 参数 / 歌词读写**；窗口过程**零触碰**音频线程 / 事件环 / shm / rack（线程纪律）。
+- `engine/ shared/ tools/ scripts/ kernels/` 零 diff；`docs/10/11/12` 零 diff；`tasks/K6-插件UI.md` 正文 / §15 不动。
+
+### 步骤 1 · 实现（文件:行）
+
+| 面 | 落点 |
+|---|---|
+| **扩展上报** | `plugin.cpp:1718`（`PluginGetExtension` 新增 `CLAP_EXT_GUI` 分支 → `oulive::GuiExtensionTable()`） |
+| **15 回调表** | `plugin/src/gui/plugin_gui.cpp:396-400`（`kGuiExt`；顺序按官方 `clap/gui/plugin-gui.h` 1.2.2：is_api_supported / get_preferred_api / create / destroy / set_scale / get_size / can_resize / get_resize_hints / adjust_size / set_size / set_parent / set_transient / suggest_title / show / hide） |
+| **窗口过程** | `plugin_gui.cpp:105-127`（`GuiWndProc`：`WM_NCCREATE` 存 `PluginGui*`、`WM_SIZE` 重排、`WM_ERASEBKGND` 抑制闪烁、`WM_CLOSE` = **隐藏 + `clap_host_gui.closed(false)`**） |
+| **嵌入路径** | `plugin_gui.cpp:305-338`（`GuiSetParent`：`WS_POPUP → WS_CHILD` + `SetParent` + `MoveWindow` 到父客户区；**U1 探针**：日志打 `⇒ **embedded**`） |
+| **浮窗路径** | `plugin_gui.cpp:340-365`（`GuiSetTransient`：`GWLP_HWNDPARENT`；日志打 `⇒ **floating**`） |
+| **窗口类即用即释放** | `plugin_gui.cpp:211`（`RegisterClassEx`，类名 `OuLiveGuiWnd_<pid>_<seq>` **每实例唯一**）→ `plugin_gui.cpp:137-152`（`DestroyGui`：`DestroyWindow` + `UnregisterClass`） |
+| **静文字（无自绘 / 无 GDI 对象）** | `plugin_gui.cpp:129-134`（`CreateStatic` = 系统 `STATIC`）+ `plugin_gui.cpp:232-241`（三行：标题 `OpenUtauLive[S1]` / build 版本行 `__DATE__ __TIME__` / 模式行） |
+| **plugin 侧接线** | `plugin.cpp:596`（`struct Plugin` 增 `oulive::PluginGui gui` 成员）；`plugin.cpp:1908-1920`（`PluginGuiState` 桥 + `FactoryCreate` 里 `GuiInstall` + `gui.host`）；`plugin.cpp:1044-1045`（`PluginDestroy` 调 `GuiRelease` 兜底，幂等）；`plugin/CMakeLists.txt:48`（`src/gui/plugin_gui.cpp` 入 `ou_live_clap`） |
+| **宿主侧扩展** | `clap_host_gui.closed` 经 `host->get_extension(CLAP_EXT_GUI)` 取用（`plugin_gui.cpp:98-103`），**仅浮窗关闭时通知**；其余宿主回调不依赖 |
+
+### 步骤 2 · 离线可执行冒烟（无 DAW；`clap.gui` 注册 / 生命周期 / 可见性）
+
+> 仪器：`artifacts/k6s1/gui_smoke.cpp`（**不进 CMake、不入库**；构建 `artifacts/k6s1/build-smoke.ps1`）。它加载**本轮构建的** `plugin/build/Release/ou_live_clap.clap`，走同一套 CLAP ABI：取 `clap.gui` → 15 回调 → 真建一个 Win32 父窗走 embedded、再走 floating。
+> raw：`artifacts/k6s1/smoke.txt`（stdout）、`artifacts/k6s1/smoke-plugin.log`（插件日志，`OULIVE_LOG_PATH` 隔离）、窗口内容 `artifacts/k6s1/win-embedded.png` / `win-floating.png`（**`PrintWindow` 直抓**，不受桌面遮挡影响）。
+
+| 检查 | 结果 |
+|---|---|
+| `get_extension(CLAP_EXT_GUI)` 非空 | ✅（S1 扩展上报） |
+| `is_api_supported(win32, embedded/floating)` | ✅ true / true；`cocoa` → false |
+| `get_preferred_api` | ✅ win32（偏好嵌入） |
+| create / get_size / can_resize(=false) / set_parent / **show / hide / show** / destroy | ✅ 全通过（embedded） |
+| create / set_transient / suggest_title / show / **IsWindowVisible=true** / set_size / destroy | ✅ 全通过（floating） |
+| 窗口内容可见（截图） | ✅ `win-embedded.png` / `win-floating.png`：`OpenUtauLive[S1]` + `build Oct 16 2026 15:39:08 (read-only UI - S1)` + `mode: embedded (parent 0x…)` / `mode: floating (owner 0x…)` |
+| destroy 后实例存活 | ✅ 事后 `CLAP_EXT_PARAMS` 仍可用、count=5 |
+
+### 步骤 3 · GDI / handle 无泄漏（S1-4）
+
+- 仪器内 **52 次 create / 52 次 destroy**（含 **50 次开/关循环**）；插件每次 `create` / `destroy` 各打一次 `GetGuiResources` 计数（`plugin_gui.cpp:70`）。
+- 循环 raw（`smoke.txt`）：**GDI 句柄 before=9 after=9（delta=0）**；USER before=15 after=14（delta=−1）。
+- 插件自打：52 条 `gui: create OK … GDI 0` / 52 条 `gui: destroy OK (GDI delta=0)`；**非零 GDI delta 行 = 0**。
+- 机制：窗口类**每实例唯一、destroy 注销**（不累积类）；控件全用系统 `STATIC`（**不 NewBrush / NewFont / CreateCompatibleDC**）⇒ GDI 净增 0。
+
+### 步骤 4 · K 锚零 diff 全量重跑（照 B1b/B2/B3 清单）
+
+> 脚本 `artifacts/k6s1/reg.ps1`（逐字镜像 `artifacts/k5b4-reg.ps1`，输出改标签 `k6s1`）；raw `artifacts/k6s1/k6s1-reg-*.txt`。判定 = 与 B4 raw **逐字节 / 逐位**对照（差异仅：脚本路径、`git=<HEAD>`、引擎侧**计时 / pid / 端口**等既有非确定项）。
+
+| 锚 | 结果 | 证据（raw） |
+|---|---|---|
+| ABI 25/25 | ✅ `ABI 校验通过：25 项全部一致` | `k6s1-reg-abi.txt` |
+| 跨语言端到端 | ✅ `跨语言端到端验证通过`；欠载块 0 | `k6s1-reg-crosslang.txt` |
+| selftest 双态 | ✅ classic / new 均 `== 自检通过 ==`、欠载块 0 | `k6s1-reg-selftest-{classic,new}.txt` |
+| k3b 8/8 | ✅ `B1 判定：✅ 全部场景逐位相等（8/8）` | `k6s1-reg-k3b.txt` |
+| k3 驱动 | ✅ `b2159cc8…` 顺序分窗逐位、`7f375629…` 回跳逐位 | `k6s1-reg-driver.txt` |
+| k4a 两源 | ✅ 全锚逐位（`b2159cc8…/1de29ce4…/17e20a08…/aa95c843…/5c62fc07…/ef95fffb…`） | `k6s1-reg-k4a-{synth,real}.txt` |
+| convert-stereo 两态 | ✅ `转换自检通过 ✓`（classic `1672dfed…`、new `e9ff050f…`，sha 与 B4 一致） | `k6s1-reg-conv-{classic,new}.txt` |
+| assert-equal | ✅ `→ 逐位相等 ✓` | `k6s1-reg-aeq.txt` |
+| assert-reset | ✅ `→ 逐位相等 ✓` | `k6s1-reg-areset.txt` |
+| classic 锚 `ecd3baee…301b` | ✅ **MATCH=True**（数据块 sha256 复得；whole-file `2c0269e5…` == B4b） | `k6s1-classic-anchor.txt` |
+| clap_check | ✅ `CLAP 壳通过`（见步骤 5） | `k6s1-reg-clap.txt` |
+
+⇒ **UI 声明（clap.gui）未改变任何声音产物**（K 锚全绿）。
+
+### 步骤 5 · clap_check 不回归（S1-5 / S1-6）
+
+- `ou_live_clap_check.exe ou_live_clap.clap 2`：`== 结论：CLAP 壳通过（可加载、端口齐备、能出声、上报 PDC、参数与状态可用）==`（`k6s1-reg-clap.txt`）。
+- **S1-6（宿主不支持 gui）**：迷你宿主**从不查 `clap.gui`**（`clap_host_check.cpp` 未改，行为不变）⇒ **headless 宿主下插件照常**（就是本条通过本身）；`PluginGetExtension` 的 gui 分支只在宿主询问时触达，create/destroy 之外的路径（init/activate/process）**零触碰** GUI 资源（U-7）。
+
+### 边界与白名单
+
+- 白名单：`plugin/src/gui/{plugin_gui.h,plugin_gui.cpp}`（新）、`plugin/src/plugin.cpp`（**只增**）、`plugin/CMakeLists.txt`（1 行）、`docs/04`（本 V123）、`docs/07`（§十一）。
+- **实测零 diff**：`git diff --stat HEAD -- engine shared tools scripts kernels docs/10-*.md docs/11-*.md docs/12-*.md` **全空**。
+- `plugin/src` 之外源码零 diff；`tasks/` 正文不动（`tasks/README.md` 的 K6 状态行 diff 为**发布方状态板**，非本轮产生）。
+- **参数表 / 参数 ID 零变化**（`plugin.cpp` 的 `kParams` 与 ids 0..4 未动；VST3 分发 Q16 预埋）。
+
+### 构建指纹（**机本标识**）
+
+| 文件 | 大小 | sha256 | 备注 |
+|---|---|---|---|
+| `plugin/build/Release/ou_live_clap.clap` | **145 920 B** | `4AE4E5D5ADFEE4568AAA111E26A966763D766047BE7094D3DD6D9435D484335B` | S1 新构建（基线 `94B3E52B…` / 138 752 B） |
+| `artifacts/fl-deploy/ou_live_clap.clap` | 145 920 B | 同上 | 部署 stage 已刷（机本，不入 git） |
+| `OuLive.Engine*.{exe,dll}` 等 .NET 件 | 不变 | `5BA4322C…` 等（B3 链） | **本轮未重编引擎** |
+
+> **MSVC PE 非重建可复现（D113 场教训，本轮再次实测）**：同一份源码三次 link 得到**三个不同 sha**（`06E62401…` / `C399C773…` / `4AE4E5D5…`，大小恒 145 920 B、行为一致）⇒ 上表 sha 为**本机标识**；回归判定一律以 **K 锚 sha / 互相对照**为准，**不以 `clap` 二进制 sha 跨机（或跨重建）比对**。交付/部署件 = `4AE4E5D5…`（上表；`artifacts/fl-deploy` 与之一致）。
+
+### B5 ✓（只加）：偏差表 v33 → **v34**（D124–D125）
+
+**D124** **`clap.gui` 扩展 + S1 可见性尖峰落定（Q1=A 原生 HWND / Q5 UI 只读）**：插件经 `CLAP_EXT_GUI` 上报 `clap_plugin_gui_t`（15 回调，embedded + floating 双路径）；窗口为**原生 Win32**（零第三方依赖）、内容 = 静文字（标题 + build 版本行 + 模式行），**UI 只读**（不接 CC / 参数 / 歌词）；窗口类**即用即释放**（create 注册、destroy 注销）；GDI 净增 0（52 次开/关循环 delta=0）。**K 锚全绿、clap_check 不回归、`plugin/src` 外零 diff**。新文件 `plugin/src/gui/plugin_gui.{h,cpp}`；`plugin.cpp` **只增 18 行**。
+**D125** **U1（嵌入 vs 浮窗）待 owner FL 实测定案（槽位）**：本机离线冒烟证明**两条路径均可用**（embedded 经 `set_parent`、floating 经 `set_transient`），但 **FL / Fruity Wrapper 实际选哪条未查证**（设计轮 U1）。插件在 `plugin.log` 打 `gui: is_api_supported(api=…, is_floating=…)` 与 `set_parent OK ⇒ **embedded**` / `set_transient OK ⇒ **floating**`；**定案待 owner FL 实测**（操作见 `docs/07` §十一）；owner 回报后用一行回填本槽（**不新开偏差号**）。
+> D121/D122/D123 等历史条目一字不动（承接 v18…v33）。
+
+**命令 / 产物**：实现 `plugin/src/gui/plugin_gui.{h,cpp}` + `plugin/src/plugin.cpp`（只增）+ `plugin/CMakeLists.txt`（1 行）；离线冒烟 `artifacts/k6s1/gui_smoke.cpp` + `artifacts/k6s1/build-smoke.ps1` + `artifacts/k6s1/shot.ps1` + raw `artifacts/k6s1/smoke.txt` / `smoke-plugin.log` / `win-embedded.png` / `win-floating.png`；K 锚重跑 `artifacts/k6s1/reg.ps1` + raw `artifacts/k6s1/k6s1-reg-*.txt`；classic 锚 `artifacts/k6s1/k6s1-classic-anchor.txt` + `k6s1-classic.wav`；文档 `docs/07` §十一（含 **偏差表 v34**）。

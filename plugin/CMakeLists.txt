@@ -45,7 +45,7 @@ if(OULIVE_BUILD_CLAP)
     GIT_TAG 1.2.2)
   FetchContent_MakeAvailable(clap)
 
-  add_library(ou_live_clap MODULE src/plugin.cpp)
+  add_library(ou_live_clap MODULE src/plugin.cpp src/gui/plugin_gui.cpp)
   target_link_libraries(ou_live_clap PRIVATE ou_live_link clap)
   target_include_directories(ou_live_clap PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
   if(WIN32)

@@ -37,6 +37,7 @@
 #endif
 
 #include "engine_link.h"
+#include "gui/plugin_gui.h"
 
 namespace {
 
@@ -590,6 +591,9 @@ std::vector<std::string> LyricsFromEnv() {
 struct Plugin {
   clap_plugin_t plugin{};
   const clap_host_t* host = nullptr;
+  // **K6 S1**：最小可见窗口状态（clap.gui/win32）。**只有宿主 main-thread 触碰**；
+  // 音频线程/看门狗从不引用（线程纪律见 plugin/src/gui/plugin_gui.h）。
+  oulive::PluginGui gui;
 
   // 与引擎的通道（音频线程只碰 shm）
   oulive::SharedMemory shm;
@@ -1037,6 +1041,8 @@ bool PluginInit(const clap_plugin_t* plugin) {
 
 void PluginDestroy(const clap_plugin_t* plugin) {
   auto* self = static_cast<Plugin*>(plugin->plugin_data);
+  // **K6 S1**：GUI 资源兜底清理（宿主若已调 gui->destroy 则这里是幂等 no-op）。
+  oulive::GuiRelease(&self->gui);
   self->stop_watchdog.store(true);
   if (self->watchdog.joinable()) self->watchdog.join();
 #ifdef _WIN32
@@ -1709,6 +1715,7 @@ const void* PluginGetExtension(const clap_plugin_t*, const char* id) {
   if (std::strcmp(id, CLAP_EXT_NOTE_PORTS) == 0) return &kNotePorts;
   if (std::strcmp(id, CLAP_EXT_PARAMS) == 0) return &kParamsExt;
   if (std::strcmp(id, CLAP_EXT_STATE) == 0) return &kStateExt;
+  if (std::strcmp(id, CLAP_EXT_GUI) == 0) return oulive::GuiExtensionTable();  // K6 S1
   return nullptr;
 }
 
@@ -1896,10 +1903,21 @@ const clap_plugin_descriptor_t kDescriptor = {
     .features = kFeatures,
 };
 
+// **K6 S1**：GUI 桥。把"从 clap_plugin_t 取本实例 GUI 状态"的访问器交给
+// `plugin/src/gui/plugin_gui.cpp`（那里的 GUI 回调无需看见 struct Plugin 的定义）。
+oulive::PluginGui* PluginGuiState(const clap_plugin_t* plugin) {
+  auto* self = static_cast<Plugin*>(plugin->plugin_data);
+  return self ? &self->gui : nullptr;
+}
+
 const clap_plugin_t* FactoryCreate(const clap_plugin_factory_t*, const clap_host_t* host, const char* plugin_id) {
   if (std::strcmp(plugin_id, kDescriptor.id) != 0) return nullptr;
   auto* self = new Plugin();
   self->host = host;
+  // **K6 S1**：登记 GUI 桥（状态取回 + 日志通道）并记下宿主导。
+  // 无 GUI 行为路径不受影响（宿主不查 clap.gui ⇒ 这些字段不会被触碰）。
+  oulive::GuiInstall(&PluginGuiState, &LogLine);
+  self->gui.host = host;
   for (int i = 0; i < kParamCount; ++i) self->params[i].store(kParams[i].def);
 
   self->plugin.desc = &kDescriptor;
