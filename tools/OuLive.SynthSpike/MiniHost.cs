@@ -63,7 +63,8 @@ internal static class MiniHost {
             int block, double seconds, bool paced, bool legato, string script, string? keySwitch,
             string[] lyrics, string outWav, string workDir, int lookaheadMs = 0, string? engineExe = null,
             string synthK = "new", double movWindowMs = 0, double longReleaseMs = 0,
-            string? lyricsFile = null, (int Cc, double Value, double AtMs)[]? ccEvents = null, int? ccEnv = null) {
+            string? lyricsFile = null, (int Cc, double Value, double AtMs)[]? ccEvents = null, int? ccEnv = null,
+            IReadOnlyList<NoteSpec>? injectedNotes = null) {
         var result = new Result { Rate = rate };
         string exe = engineExe != null
             ? (Path.IsPathRooted(engineExe) ? engineExe : Path.Combine(root, engineExe))
@@ -223,6 +224,16 @@ internal static class MiniHost {
             if (ccEvents != null) {
                 foreach (var cc in ccEvents)
                     evs.Add(((long)(cc.AtMs * rate / 1000.0), (int)OuLiveEventType.Cc, cc.Cc, 0, (float)cc.Value));
+            }
+            // **K5 B3**：注入"选择器音符"（`--k5-b3-note`）——与 `notes` 不同，它**不进预热**：
+            // `note-sound=0` 时该键不发声（PickEntry 返回 null）⇒ 若进预热会白等"该音建出 voice"。
+            if (injectedNotes != null) {
+                foreach (var n in injectedNotes) {
+                    long on = (long)(n.AtMs * rate / 1000.0);
+                    long off = (long)((n.AtMs + n.LenMs) * rate / 1000.0);
+                    evs.Add((on, (int)OuLiveEventType.NoteOn, n.Tone, 0, 1.0f));
+                    evs.Add((off, (int)OuLiveEventType.NoteOff, n.Tone, 0, 0.5f));
+                }
             }
             long mid = (long)(seconds * 0.5 * rate);
             switch (script) {

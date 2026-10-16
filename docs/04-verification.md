@@ -4013,3 +4013,103 @@ dotnet run --project tools\OuLive.SynthSpike -c Release --no-build -- --voiceban
 **D116** **`[bind]` 与 env 的优先级组**：**`OULIVE_CC_LYRIC` 显式值 > `[bind] cc` > 20（R2 缺省）**——env 一旦显式设定即夺权（与 legacy 同优先级，兼容既有部署与 `artifacts/CC20_音素对照表.md`）；无 `[bind]` ⇒ 一切照旧（20 = legacy）。`cc=`（空）⇒ 关闭 CC 选择。**D113–D114 等历史条目一字不动**（承接 v18…v29）。
 
 **命令 / 产物**：仪器报 `artifacts/k5b2-instrument.md`（`--k5-b2-report`）；表 `artifacts/k5b2-table-{bind48,none48,direct48}.txt`；交付 wav `artifacts/k5b2-cc71-{mid,b}.wav` + `k5b2-cli-cc71.wav`；activate-log/引擎 stderr `artifacts/k5b2-cli-engine.err.txt`；classic 证据 `artifacts/k5b1-b2-*.err`（对 `k5b1-after-*`/`k5b1-b1b-*`）；回归 `artifacts/k5b2-reg-*.txt`；主报告 `artifacts/k5b2-report.md`（含 **偏差表 v30**）。
+
+---
+
+## V120 · K5 B3：NoteNumber 选择器（`[bind] note` select-and-sing）+ keyswitch 冲突校验（**K5-G3 数字门**）
+
+**依据**：`tasks/K5-歌词与音素接口.md` §7 表第三行（B3 批 = **G3 + 冲突校验**）+ §12 裁K5（**R3 note-sound=1**、**R4 note 缺省=关**）；设计轮 `artifacts/k5-design-proposal.md` §3-F2（`note`/`note-mode`/`note-sound` 字段草案）/ §3.2(c)-7（keyswitch×note 重叠校验）。基线 = HEAD **`88b2cfc`**（B2 已入库）。**引擎自读注册表**（`plugin/` 本批**零 diff**）。**白名单**：`engine/OuLive.Engine/{EngineHost,Program}.cs` + `tools/OuLive.SynthSpike/*` + `docs/04/07`（报告 §9）。
+
+**classic 口径（承接 R1/D115）**：note 选择逻辑同样在 `EngineHost`（classic/new 两态共用）。本批判据 = **旧输入（legacy 表 / 旧 env / 无 `[bind] note`）下取词与日志一致（运行噪声除外，D118）**；`PickEntry` 的 **keyswitch 分支逐字保留**，note 分支**只增不删**且**位于 keyswitch 分支之后**（keyswitch 复位优先）。
+
+### 步骤 1 · 实现（note 源 + 冲突校验 + 注入钩子）
+
+- **`EngineHost.cs`**：`ApplyBindRegistry` 新增 `note`（`lo-hi` / `lo..hi` / 单值；缺省关 R4）、`note-mode`（`region` 缺省 / `index`）、`note-sound`（R3 缺省 1）、`note-target`（仅 region；缺省全表）。`MapNoteToIndex`：`region` = `idx=round((tone−lo)/(hi−lo)×(t1−t0))`（缺省 `[t0,t1]=[0,N−1]` 全表，端点在位）；`index` = `idx=tone−lo`。`PickEntry` 的 **note 分支在 keyswitch 分支之后** ⇒ 重叠时 **keyswitch 优先**；`note-sound=1` **选择即唱**（select-and-sing），`note-sound=0` **静默选择**（keyswitch 语义 ⇒ `return null`，只钉下一个音符）。`CheckNoteKeySwitchOverlap`：区间重叠 ⇒ 一行明确警告（keyswitch 优先）；不重叠 ⇒ 一行 ✓；**只在日志警告，不阻止系统运行**。`setLyrics` 落 keyswitch 后再次校验（note×keyswitch 两侧都已知才判定）。
+- **`Program.cs`**：注释更新（B3 note 字段现已生效；legacy/env 路径一字未改）。
+- **SynthSpike**：`--k5-b3-note "<tone>[@<ms>[+<len>]][,...]"`（注入**选择器音符**，**不进预热** ⇒ `note-sound=0` 也能测）、`--k5-b3-table <path>`（引擎子进程 `OULIVE_LYRICS_FILE`）、`--k5-b3-report`（全段仪器报，`ReportK5b3.cs` 新文件）；`MiniHost` 新增 `injectedNotes` 通道。
+- **集成点 3.0（判据澄清，未见路线矛盾）**：派发 §7 第三行把 `note-mode` 写作"**区间映射**"、K5-G3 期望"**区间线性映射**"，而设计 §3-F2 样例写 `note-mode = index`。本批按**派发 §7 / K5-G3 口径**落地 **`region` 为缺省**，同时实现 `index`（作对照，§4），**未停**（派发为准、设计为草案）。
+
+### 步骤 2 · K5-G3 数字矩阵（`[bind] note=48..59`，region，note-sound=1）
+
+`artifacts/k5b3-table-note4859.txt`（N=48）；注入 tone=48..59 各档（间距 1200 ms > 引擎歌词日志 1 条/秒限流）。期望 `idx = round((tone−48)/11×47)`。
+
+| 注入 tone | 48 | 49 | 50 | 51 | 52 | 53 | 54 | 55 | 56 | 57 | 58 | 59 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 期望（1 基） | #1 | #5 | #10 | #14 | #18 | #22 | #27 | #31 | #35 | #39 | #44 | #48 |
+| 观测（引擎日志 `歌词选择（Note）N ⇒ 音素 #k/48`） | #1 | #5 | #10 | #14 | #18 | #22 | #27 | #31 | #35 | #39 | #44 | #48 |
+| 判定 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+
+> **全绿（12/12）**；`artifacts/k5b3-instrument.md` §1。交付 wav `artifacts/k5b3-note4859-sweep.wav`（峰值 0.5806｜建音 12 次 ⇒ 每个选择键自身也发声 = select-and-sing ✓）。
+
+### 步骤 3 · `note-sound=0` / R4 未绑对照 / `note-mode=index` / 冲突校验矩阵
+
+| 场景 | 输入 | 观测 | 判定 |
+|---|---|---|---|
+| **note-sound=0**（静默选择） | `k5b3-table-note-silent.txt` + 注入 48..59 | 选择日志 **12/12 档下标正确**；**峰值 0.00000**、`CreateVoice` **0 次** ⇒ 该键不发声 | ✅ |
+| **R4 未绑对照** | `k5b3-table-nobind.txt` + 注入 48..59 | `歌词选择（Note）` 行 **0** 条 ⇒ 无效果（失效安全）；顺序消耗照常 | ✅ |
+| `note-mode=index` 对照 | `k5b3-table-index.txt` + 注入 48/53/59 | #1 / #6 / #12（= `tone−48`） | ✅ |
+| **冲突·重叠** | `[bind] note=[48,59]` × keyswitch `[48,55]`，注入 48、57 | 警告行 **有**；tone=48 **复位（keyswitch 优先）**、**无** Note 选择；tone=57 选择 #39 | ✅ |
+| **冲突·无重叠** | `[bind] note=[48,59]` × keyswitch `[60,71]`，注入 48、59 | 确认行 **`无重叠 ✓`**；tone=48 #1、tone=59 #48 正常选择 | ✅ |
+
+**引擎冲突日志（`artifacts/k5b3-instrument.md` §6）**：
+
+```text
+[engine] 表 [bind]：激活 1 项 ⇒ 歌词选择 CC=20｜cc-mode=linear｜cc-base=0｜note=[48,59]（region）｜note=48-59
+[engine] 冲突校验：[bind] note=[48,59] 与 keyswitch=[48,55] **重叠** [48,55] ⇒ **keyswitch 优先**（重叠键只复位、不选音素；note 源在此区静默失效；系统照常运行）
+[engine] 冲突校验：[bind] note=[48,59] 与 keyswitch=[60,71] **无重叠** ✓
+```
+
+**独立 CLI 钩子**（`--k3b-live --k5-b3-table … --k5-b3-note 48`）：引擎日志 `歌词选择（Note）48 … ⇒ 音素 #1/48「* あ」（note-sound=1：select-and-sing ⇒ 本键也发声 ✓）`，交付 wav `artifacts/k5b3-cli-note.wav`（峰值 0.5129）。
+
+### 步骤 4 · classic 零 diff 证据（旧输入 + 边界零 diff）
+
+`artifacts/k5b1-capture.ps1 -Tag b3` 复跑，**歌词相关行**对 B2 记录件（`k5b1-b2-*.err`）：
+
+| 组 | 输入 | 判定 |
+|---|---|---|
+| (a) env legacy `OULIVE_LYRICS="a\|i\|u"` | 无表头 | ✅ **一致**（运行噪声除外） |
+| (b) legacy 文件（8 行无头） | 无表头 | ✅ 一致 |
+| (d) legacy 逆序 / (e) 新格式**无 `[bind]`** 逆序 | — | ✅ 一致 |
+| (l) legacy + BOM | — | ✅ 一致 |
+| (c)/(k) 新格式含 `[bind]`（`note=48-95`） | `k5b1-table{, -bom}.txt` | **唯一且刻意变化**：`[bind]` 激活行新增 `｜note=[48,95]（index）` ⇒ B3 note 源激活；**取词路径行不变** |
+
+- **classic 离线路（引擎 classic 锚）**：`--render-range --note 55:200:1500`（wav16 `data` chunk）sha = `ecd3baeed3a0cc4dfa92a586650cc5ed8e9f8e4458b22133bb6e64fc59f5301b` ✅（== V118/V119 记录值）。
+- **源码 diff 形状**：`EngineHost.cs` **删除仅 1 行**（`ApplyBindRegistry` 的日志返回串，改为含 note 的多段串），其余**全为新增**（字段 / note 解析 / `MapNoteToIndex` / `CheckNoteKeySwitchOverlap` / `PickEntry` note 分支 / `setLyrics` 校验）；**keyswitch 分支 / V97 语句 / 顺序消耗语句文本零改**（`git diff --unified=0` 无该区删除）。`Program.cs` 删除 1 行（注释）。**边界零 diff**：`plugin/`、`shared/`、`engine/OuLive.Synth/`、`engine/OuLive.Render/`、`docs/10/11/12`、`scripts/` 源码全空。
+
+### 步骤 5 · 全量 K 锚重跑（照 B2 清单）
+
+| 锚 | 值 | 判定 |
+|---|---|---|
+| ABI `verify-abi.ps1` | **25 项全部一致** | ✅ |
+| 跨语言 `cross-lang-check.ps1` | 端到端通过 | ✅ |
+| selftest classic / new(512) | 双「自检通过」、欠载块 **0** | ✅ |
+| K3b `--k3b-report` | **8/8 全部场景逐位相等** + `0.0/0.0/0 bin` | ✅ |
+| K3 驱动 `--k3-driver-selftest` | 「阶段二自证判定：**三项全绿**（含暂存优先）」 | ✅ |
+| K4a N1/N2（合成源） | 再生 `k4a-instrument-report.md` == 记录件（`5908EF06…`）**逐字节** | ✅ |
+| K4a N1/N2（真实源） | 再生 `k4a-real-report.md` == 记录件（`CA52E632…`）**逐字节** | ✅ |
+| `--convert-stereo` 两臂 | `330CFC8D…` == `r11-live-mono-classic.wav`；`A8A2E679…` == `r11-live-mono-new.wav`（逐字节） | ✅ |
+| engine classic 锚 | `ecd3baeed3a0cc4d…f5301b` | ✅ |
+| `ou_live_clap_check.exe <clap> 2` | 「CLAP 壳通过」 | ✅ |
+| **K5-G3 仪器报**（新） | `--k5-b3-report` 全绿（矩阵 + 静默 + R4 + index + 冲突） | ✅ |
+
+> 回归输出 `artifacts/k5b3-reg-*.txt`（运行脚本 `artifacts/k5b3-reg.ps1`）；报错/证据 `artifacts/k5b3-*.{md,wav,txt}`。
+
+### 构建指纹（`dotnet build OpenUtauLive.slnx -c Release`，0 错误）
+
+| 程序集 | 时间 | 大小 | sha256（前 16） | vs B2 |
+|---|---|---|---|---|
+| **`OuLive.Engine.dll`** | 14:20:33 | **124 416 B** | **`EA9163149A5F17A9`** | **变**（+note 源 + 冲突校验；B2 `E902C09C…`） |
+| `OuLive.Engine.exe` | 14:20:33 | 162 304 B | `054C7937DFCDD9F7` | 变（apphost 重打包） |
+| **`OuLive.SynthSpike.dll`** | 14:24:16 | **450 560 B** | **`F6099856810B9C50`** | **变**（+K5 B3 CLI + `ReportK5b3`） |
+| `OuLive.Synth.dll` | 14:20:29 | 38 400 B | `58E990025ACB90F0` | 二进制刷新（**源码零 diff**；全解重建，K 锚逐字节不变） |
+| `OuLive.Render.dll` | 14:20:30 | 70 144 B | `BB08196187E528BE` | 同上（源码零 diff） |
+
+> `plugin/` 未重编（源码零 diff；`.clap` 仍 `94B3E52B…`/B1b 交付件）。
+
+### B5 ✓（只加）：偏差表 v30 → **v31**（D117–D118）
+
+**D117** **`[bind] note` NoteNumber 选择器（select-and-sing）+ keyswitch 冲突校验（G3）**：`ApplyBindRegistry` 解析 `note`/`note-mode`/`note-sound`/`note-target`（**缺省关**，R4 失效安全）；`PickEntry` note 分支**在 keyswitch 之后**（**keyswitch 优先**）；`note-sound=1`（R3 缺省）选择即唱、`note-sound=0` 静默选择（keyswitch 语义）；`region`（缺省，派发 §7/ K5-G3 口径）= 区间线性铺到全表、`index` = `tone−lo`（§3-F2 对照）。**冲突校验**：重叠 ⇒ 一行警告（keyswitch 优先）、不重叠 ⇒ 一行 ✓、**不阻止运行**。测试钩子：SynthSpike `--k5-b3-note`/`--k5-b3-table`/`--k5-b3-report`。**判据澄清（集成点 3.0）**：派发把 `note-mode` 称"区间映射"，设计样例写 `index` ⇒ 以派发为准（`region` 缺省，`index` 同实现）。
+**D118** **K5 零 diff 口径注照码（终审 ③ 建议）**：K5 批次的 "`<<逐字节>>`" 表述统一改为 **"歌词相关行一致（运行噪声除外）"** —— 旧输入（legacy 表/env、无 `[bind]`）下**取词路径与 `[engine]` 歌词/表相关日志一致**；**行内含时间的诊断**（如 `预测预热…耗时 N ms`）属**运行噪声**、不计入逐字节。行为性 diff 判据不变（classic 分支 / 旧输出恒零）。
+> D115/D116 等历史条目一字不动（承接 v18…v30）。
+
+**命令 / 产物**：仪器报 `artifacts/k5b3-instrument.md`（`--k5-b3-report`）；表 `artifacts/k5b3-table-{note4859,note-silent,nobind,index}.txt`；交付 wav `artifacts/k5b3-note4859-sweep.wav` + `k5b3-note-silent.wav` + `k5b3-cli-note.wav`；classic 证据 `artifacts/k5b1-b3-*.err`（对 `k5b1-b2-*.err`）；回归 `artifacts/k5b3-reg-*.txt` + 运行脚本 `artifacts/k5b3-reg.ps1`；主报告 `artifacts/k5b3-report.md`（含 **偏差表 v31**）。

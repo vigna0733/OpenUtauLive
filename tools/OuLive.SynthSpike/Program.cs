@@ -136,6 +136,17 @@ internal sealed class Options {
     public int? K5b2EnvCc;
     /// <summary>`--k5-b2-report`：K5 B2 **CC 选择器仪器报**（数字矩阵 + 交付 wav + activate-log）。</summary>
     public bool K5b2Report;
+
+    // ---------------- K5 B3（任务书 tasks/K5-歌词与音素接口.md §7 表第三行：NoteNumber 选择器 + 冲突校验）
+    /// <summary>`--k5-b3-note "<tone>[@<ms>[+<len>]][,...]"` 或 `"<tone>:<atMs>:<lenMs>[,...]"`：
+    /// 注入**选择器音符**（NoteOn/NoteOff 进事件环；**不进预热** ⇒ `note-sound=0` 也能测）。
+    /// 单值 `48` ⇒ tone=48、at=300 ms、len=900 ms。</summary>
+    public string? K5b3Note;
+    /// <summary>`--k5-b3-table <path>`：给引擎子进程的 `OULIVE_LYRICS_FILE`（引擎自读 `[bind] note=…`）。</summary>
+    public string? K5b3Table;
+    /// <summary>`--k5-b3-report`：K5 B3 **NoteNumber 选择器 + 冲突校验仪器报**（K5-G3 数字矩阵）。</summary>
+    public bool K5b3Report;
+
     /// <summary>`--k3b-step "wav,fromFrame,toFrame"` ×2：morph 窗谱步进对照（B3）。</summary>
     public string? K3bStepA, K3bStepB;
 
@@ -226,6 +237,7 @@ public static class Program {
         // K3b：morph 窗步进对照（只读两段 wav）与微型宿主（真引擎进程）——都不需要尖峰上下文。
         if (_opt.K3bStepA != null) return ReportK3b.Step(root, _opt.K3bStepA, _opt.K3bStepB!);
         if (_opt.K5b2Report) return ReportK5b2.Run(root, _opt);
+        if (_opt.K5b3Report) return ReportK5b3.Run(root, _opt);
         if (_opt.K3bLive) return RunK3bLive(root);
         if (_opt.K3bpNotes != null) return ReportK3bp.Repro(root);
 
@@ -263,12 +275,16 @@ public static class Program {
     /// 产音频与契约数字（B3/B4/B6）。引擎日志（stderr）落盘到 `--k3b-live-workdir`。
     /// </summary>
     static int RunK3bLive(string root) {
-        if (string.IsNullOrEmpty(_opt.K3bLiveNotes)) {
-            Console.Error.WriteLine("--k3b-live 需要 --k3b-live-notes \"tone:atMs:lenMs[,...]\"");
+        // **K5 B3**：`--k5-b3-note` 可独立提供"选择器音符"（不进预热）⇒ 允许 `--k3b-live-notes` 为空。
+        var injectedNotes = ParseB3Notes(_opt.K5b3Note);
+        if (string.IsNullOrEmpty(_opt.K3bLiveNotes) && injectedNotes == null) {
+            Console.Error.WriteLine("--k3b-live 需要 --k3b-live-notes \"tone:atMs:lenMs[,...]\"（或 --k5-b3-note）");
             return 1;
         }
-        var notes = _opt.K3bLiveNotes.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
-            .Select(MiniHost.NoteSpec.Parse).ToList();
+        var notes = string.IsNullOrEmpty(_opt.K3bLiveNotes)
+            ? new List<MiniHost.NoteSpec>()
+            : _opt.K3bLiveNotes.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                .Select(MiniHost.NoteSpec.Parse).ToList();
         string voicebank = ResolveVoicebankDir(root);
         string work = _opt.K3bLiveWorkDir ?? Path.Combine(Path.GetTempPath(), "opencode", "k3b-live");
         string outWav = _opt.K3bLiveOut ?? "";
@@ -283,7 +299,7 @@ public static class Program {
             _opt.K3bLivePaced, legato, _opt.K3bLiveScript, _opt.K3bLiveKeySwitch, lyrics, outWav, work,
             _opt.K3bLiveLookaheadMs, _opt.K3bLiveEngine, _opt.K3bLiveSynthK,
             _opt.K3bLiveMovWindowMs, _opt.K3bLiveLongReleaseMs,
-            _opt.K5b2Table, ccEvents, _opt.K5b2EnvCc);
+            _opt.K5b2Table ?? _opt.K5b3Table, ccEvents, _opt.K5b2EnvCc, injectedNotes);
 
         Console.WriteLine("== K3b 微型宿主（节奏检查器，真引擎进程）==");
         Console.WriteLine($"  音源/采样率      {voicebank} / {r.Rate} Hz");
@@ -411,6 +427,9 @@ public static class Program {
                 case "--k5-b2-table": o.K5b2Table = Value("--k5-b2-table"); break;
                 case "--k5-b2-env-cc": o.K5b2EnvCc = int.Parse(Value("--k5-b2-env-cc") ?? "20"); break;
                 case "--k5-b2-report": o.K5b2Report = true; break;
+                case "--k5-b3-note": o.K5b3Note = Value("--k5-b3-note"); break;
+                case "--k5-b3-table": o.K5b3Table = Value("--k5-b3-table"); break;
+                case "--k5-b3-report": o.K5b3Report = true; break;
                 case "--k3bp-repro": o.K3bpNotes = Value("--k3bp-repro"); break;
                 case "--k3bp-notes": o.K3bpNotes = Value("--k3bp-notes"); break;
                 case "--k3bp-ms": o.K3bpMs = double.Parse(Value("--k3bp-ms") ?? "800"); break;
@@ -445,7 +464,7 @@ public static class Program {
         if (!o.Help && !o.Report && !o.ListAliases && !o.K1Report && !o.K1Ab && !o.K1Stats && !o.K1Ladder && !o.K1cProbe
             && !o.K1cContinuity && !o.K2Report && !o.K2Ab && !o.K3DriverSelfTest && !o.K3bReport && !o.K3bLive
             && !o.K4aReport && !o.K4aAb && !o.K4aAbTension3x && o.K4aDumpFrameAp == null
-            && !o.K5b2Report
+            && !o.K5b2Report && !o.K5b3Report
             && o.Legato == null && o.ConvertStereoIn == null && o.K3bStepA == null && o.K3bpNotes == null) {
             if (o.Synth is not ("classic" or "pulse" or "harmonic")) {
                 throw new ArgumentException("必须指定 --synth {classic,pulse,harmonic}");
@@ -486,6 +505,37 @@ public static class Program {
             list.Add((cc, value, atMs));
         }
         return list.ToArray();
+    }
+
+    /// <summary>
+    /// **K5 B3**：解析 `--k5-b3-note`。两种写法：
+    /// ① `tone:atMs:lenMs`（与 `--k3b-live-notes` 同格式）；② `tone[@atMs[+lenMs]]`（简写；缺省 300/900）。
+    /// 多项逗号分隔。这些音符**只进事件环、不进预热**（`note-sound=0` 时它们不发声）。
+    /// </summary>
+    internal static List<MiniHost.NoteSpec>? ParseB3Notes(string? spec) {
+        if (string.IsNullOrWhiteSpace(spec)) return null;
+        var list = new List<MiniHost.NoteSpec>();
+        foreach (string item in spec.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)) {
+            if (item.Contains(':')) { list.Add(MiniHost.NoteSpec.Parse(item)); continue; }
+            string s = item;
+            double at = 300, len = 900;
+            int atIdx = s.IndexOf('@');
+            if (atIdx >= 0) {
+                string tail = s[(atIdx + 1)..];
+                s = s[..atIdx];
+                int plus = tail.IndexOf('+');
+                if (plus >= 0) {
+                    at = double.Parse(tail[..plus], System.Globalization.CultureInfo.InvariantCulture);
+                    len = double.Parse(tail[(plus + 1)..], System.Globalization.CultureInfo.InvariantCulture);
+                } else {
+                    at = double.Parse(tail, System.Globalization.CultureInfo.InvariantCulture);
+                }
+            }
+            int tone = int.Parse(s.Trim());
+            if (tone is < 0 or > 127) throw new ArgumentException($"--k5-b3-note 音高越界：{tone}");
+            list.Add(new MiniHost.NoteSpec { Tone = tone, AtMs = at, LenMs = len });
+        }
+        return list;
     }
 
     /// <summary>接受十进制与 0x 十六进制（K1 的 `--mod-seed` 默认 0x4B31）。</summary>
@@ -579,6 +629,9 @@ public static class Program {
           --k5-b2-cc "<n>=<v>[@<ms>][,...]"  K5 B2：注入下标选择 CC（引擎侧 [bind] cc=n 生效；v∈0..1；默认 ms=0）
           --k5-b2-table <path>   K5 B2：给引擎子进程的 OULIVE_LYRICS_FILE（引擎自读 [bind]；插件侧零改动）
           --k5-b2-env-cc <n>     K5 B2：给引擎子进程设 OULIVE_CC_LYRIC=n（测 env 覆盖 [bind] cc）
+          --k5-b3-report         K5 B3：NoteNumber→表下标选择器 + keyswitch 冲突校验仪器报（K5-G3 数字矩阵）
+          --k5-b3-note "<tone>[@<ms>[+<len>]][,...]"  K5 B3：注入选择器音符（不进预热；note-sound=0 也能测）
+          --k5-b3-table <path>   K5 B3：给引擎子进程的 OULIVE_LYRICS_FILE（引擎自读 [bind] note=…）
           --k3b-step "wav,from,to" "wav,from,to"    K3b/B3：morph 窗谱步进对照（K2 裁K2-3 口径）
           --k3bp-repro "aliasA:toneA,aliasB:toneB"  K3bp-2：A#→清音谷→G# 两音链**离线复现**（build=BuildChain，核=harmonic+ampSqrt，窗=80ms）
               --k3bp-ms <ms>             两音符长度（默认 800）

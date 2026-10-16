@@ -538,7 +538,8 @@ public static class Program {
         // （`TableLoader.ParseModern`：`[meta]/[bind]/[table]` 三段 + `#` 注释 + 行尾 metadata 列）。
         // **没有表头 ⇒ 下面这段 legacy 裸列表解析一字未改** —— 这就是"旧输入逐字节不变"的 opt-in 锚
         // （G5 口径，`tasks/K5` §12 R1）。
-        // **K5 B2**：`[bind]` 现已**生效**（`cc` / `cc-mode` / `cc-base`；`select-mode` 缺省 hold = 现状），
+        // **K5 B2/B3**：`[bind]` 现已**生效**（`cc` / `cc-mode` / `cc-base`；`select-mode` 缺省 hold = 现状；
+        // **B3** `note` / `note-mode` / `note-sound` / `note-target` = NoteNumber→表下标选择器，缺省关 R4），
         // 由 `EngineHost.ApplyBindRegistry` 接线 —— 只在**新格式文件**（opt-in）里出现 `[bind]` 时才起作用，
         // legacy/env 输入完全不受影响。env `OULIVE_CC_LYRIC` 仍可覆盖 `[bind] cc`（兼容既有部署）。
         // `[meta] voicebank` 仍只打印、不改运行时音源（R11/R-30）。

@@ -137,6 +137,22 @@ public sealed class EngineHost : IDisposable {
     /// <summary>**K5 B2**：`[bind] cc-base`（`direct` 模式的减法基；0 = 内部 0 基）。</summary>
     int _ccBase;
 
+    // ---- K5 B3：`[bind] note`（NoteNumber → 表下标选择器；R3 note-sound=1 / R4 缺省关）
+    /// <summary>**K5 B3**：`[bind] note` NoteNumber 区间下界（-1 = 关闭 ⇒ 失效安全，R4；keyswitch 同理）。</summary>
+    int _bindNoteLo = -1;
+    /// <summary>**K5 B3**：`[bind] note` NoteNumber 区间上界（与 <see cref="_bindNoteLo"/> 成对；-1 = 关闭）。</summary>
+    int _bindNoteHi = -1;
+    /// <summary>**K5 B3**：`[bind] note-mode`。`region`（缺省，派发 §7 表第三行"区间映射"）= 区间线性铺到
+    /// 目标下标区间（缺省 = 全表）；`index` = 每个键一项（`idx = tone − note-lo`，§3-F2 样例口径）。</summary>
+    string _noteMode = "region";
+    /// <summary>**K5 B3**：`[bind] note-sound`（R3 缺省 **1** = select-and-sing：选择键本身发声；
+    /// 0 = 静默选择 = keyswitch 语义，只钉"下一个音符用哪个音素"、本键不发声）。</summary>
+    bool _noteSound = true;
+    /// <summary>**K5 B3**：`[bind] note-target`（仅 `region`；目标下标区间 `t0-t1`；缺省 = 全表 [0,N−1]）。</summary>
+    int _noteTargetLo = -1;
+    /// <summary>**K5 B3**：`[bind] note-target` 上界（缺省 = 全表）。</summary>
+    int _noteTargetHi = -1;
+
     // ---- K3b 实时连音（相邻音符特征域 morph；只在 new 态存在，classic 完全不可见）
     /// <summary>**K3b-3 定案缺省**（所有者 T12-160 终裁）：morph 窗地板 80 ms（8 帧）= <c>TransConfig.WindowFloorMs</c> 缺省。</summary>
     const double DefaultWindowFloorMs = 80.0;
@@ -559,9 +575,120 @@ public sealed class EngineHost : IDisposable {
             }
         }
 
+        // ---- K5 B3：note（NoteNumber 区间；缺省关 = 失效安全，R4）
+        //
+        // 与 keyswitch 的关系：**keyswitch 优先**（PickEntry 里 note 分支在 keyswitch 分支之后）。
+        // 两者区间**重叠** ⇒ 冲突校验打一行明确警告，但**不阻止系统运行**（重叠键只复位、不选音素）。
+        bool noteSeen = false;
+        if (bind.TryGetValue("note", out string? noteRaw)) {
+            noteSeen = true;
+            string nv = noteRaw.Trim();
+            if (nv.Length == 0) {
+                _bindNoteLo = _bindNoteHi = -1;
+                notes.Add("note=（空）⇒ 关闭 Note 选择");
+            } else if (TryParseMidiRange(nv, out int nlo, out int nhi)) {
+                _bindNoteLo = nlo; _bindNoteHi = nhi;
+                notes.Add($"note={nlo}-{nhi}");
+            } else {
+                notes.Add($"note=`{nv}` 非法（须 `lo-hi` / `lo..hi` / 单值，0–127）⇒ 忽略，保持关闭");
+            }
+        }
+
+        // ---- note-mode（region 缺省 = 派发 §7 表第三行"区间映射"；index = §3-F2 样例口径）
+        if (bind.TryGetValue("note-mode", out string? nmRaw)) {
+            noteSeen = true;
+            string nm = nmRaw.Trim().ToLowerInvariant();
+            if (nm is "region" or "index") {
+                _noteMode = nm;
+                notes.Add($"note-mode={nm}");
+            } else if (nm.Length == 0) {
+                notes.Add("note-mode=（空）⇒ 按缺省 region");
+            } else {
+                notes.Add($"note-mode=`{nmRaw.Trim()}` 非法（只认 region/index）⇒ 按 region");
+            }
+        }
+
+        // ---- note-sound（R3 缺省 1 = select-and-sing；0 = 静默选择）
+        if (bind.TryGetValue("note-sound", out string? nsRaw)) {
+            noteSeen = true;
+            string ns = nsRaw.Trim();
+            if (ns == "1") {
+                _noteSound = true;
+                notes.Add("note-sound=1（select-and-sing：选择键也发声）");
+            } else if (ns == "0") {
+                _noteSound = false;
+                notes.Add("note-sound=0（静默选择：选择键不发声 = keyswitch 语义）");
+            } else {
+                notes.Add($"note-sound=`{ns}` 非法（须 0/1）⇒ 按缺省 1");
+            }
+        }
+
+        // ---- note-target（仅 region；目标下标区间；空/缺省 = 全表）
+        if (bind.TryGetValue("note-target", out string? ntRaw)) {
+            noteSeen = true;
+            string nt = ntRaw.Trim();
+            if (nt.Length == 0) {
+                _noteTargetLo = _noteTargetHi = -1;
+                notes.Add("note-target=（空）⇒ 全表");
+            } else if (TryParseMidiRange(nt, out int t0, out int t1)) {
+                _noteTargetLo = t0; _noteTargetHi = t1;
+                notes.Add($"note-target={t0}-{t1}");
+            } else {
+                notes.Add($"note-target=`{nt}` 非法（须 `t0-t1` / `t0..t1` / 单值）⇒ 全表");
+            }
+        }
+
         string active = _ccLyric < 0 ? "（关闭）" : _ccLyric.ToString();
-        return $"歌词选择 CC={active}｜cc-mode={_ccMode}｜cc-base={_ccBase}" +
+        string noteSummary = noteSeen
+            ? (_bindNoteLo >= 0
+                ? $"｜note=[{_bindNoteLo},{_bindNoteHi}]（{_noteMode}" +
+                  (_noteSound ? "" : "，静默 note-sound=0") + "）"
+                : "｜note=（关闭）")
+            : string.Empty;
+        // keyswitch 此刻多半尚未经 setLyrics 下发 ⇒ 延后到 setLyrics 里再做区间重叠校验（避免误报）。
+        CheckNoteKeySwitchOverlap();
+        return $"歌词选择 CC={active}｜cc-mode={_ccMode}｜cc-base={_ccBase}{noteSummary}" +
                (notes.Count > 0 ? "｜" + string.Join("；", notes) : "");
+    }
+
+    /// <summary>
+    /// **K5 B3**：解析 MIDI 区间/单值（`lo-hi`、`lo..hi`、单值 `k` ⇒ [k,k]）。越界或倒置 ⇒ false。
+    /// </summary>
+    static bool TryParseMidiRange(string s, out int lo, out int hi) {
+        lo = hi = -1;
+        string t = s.Trim();
+        int sep = t.IndexOf("..", StringComparison.Ordinal);
+        string a, b;
+        if (sep >= 0) { a = t[..sep]; b = t[(sep + 2)..]; }
+        else {
+            int dash = t.IndexOf('-');
+            if (dash <= 0) { a = t; b = t; }        // 单值（或负数 = 非法）
+            else { a = t[..dash]; b = t[(dash + 1)..]; }
+        }
+        if (!int.TryParse(a.Trim(), out lo) || !int.TryParse(b.Trim(), out hi)) { lo = hi = -1; return false; }
+        if (lo is < 0 or > 127 || hi is < 0 or > 127 || lo > hi) { lo = hi = -1; return false; }
+        return true;
+    }
+
+    /// <summary>
+    /// **K5 B3**：`[bind] note` 区间与 keyswitch 区间的**冲突校验**（重叠 ⇒ 警告；不重叠 ⇒ 一行确认）。
+    ///
+    /// 语义（派发 §7 表第三行 / §3-F2-7）：两者**重叠**时 **keyswitch 优先** —— 重叠键只复位、不选音素，
+    /// note 源在重叠区静默失效；**只在日志里明确警告一行，不阻止系统运行**。两面都已知才判定（否则静默延后）。
+    /// </summary>
+    void CheckNoteKeySwitchOverlap() {
+        int nlo = Volatile.Read(ref _bindNoteLo), nhi = Volatile.Read(ref _bindNoteHi);
+        int klo = Volatile.Read(ref _keySwitchLow), khi = Volatile.Read(ref _keySwitchHigh);
+        if (nlo < 0 || nhi < 0) return;       // note 源未开 ⇒ 无冲突可言
+        if (klo < 0 || khi < 0) return;       // keyswitch 未设 ⇒ 延后（setLyrics 时再判）
+        int olo = Math.Max(nlo, klo), ohi = Math.Min(nhi, khi);
+        if (olo <= ohi) {
+            Console.Error.WriteLine($"[engine] 冲突校验：[bind] note=[{nlo},{nhi}] 与 keyswitch=[{klo},{khi}] " +
+                                    $"**重叠** [{olo},{ohi}] ⇒ **keyswitch 优先**" +
+                                    "（重叠键只复位、不选音素；note 源在此区静默失效；系统照常运行）");
+        } else {
+            Console.Error.WriteLine($"[engine] 冲突校验：[bind] note=[{nlo},{nhi}] 与 keyswitch=[{klo},{khi}] **无重叠** ✓");
+        }
     }
 
     int PredictivePrewarm() {
@@ -1904,6 +2031,26 @@ public sealed class EngineHost : IDisposable {
                 Console.Error.WriteLine($"[engine] 复位键 tone={tone} 只复位、不发声（避免远处移调的怪声）");
                 return null;
             }
+            // **K5 B3：`[bind] note` NoteNumber → 表下标选择器** ✓
+            //
+            // 位置**必须在 keyswitch 分支之后**（K3 纪律：keyswitch 复位优先）——
+            // 两者区间重叠时 keyswitch 赢（重叠键上面已 return null ⇒ 这里根本走不到），
+            // 冲突校验（`CheckNoteKeySwitchOverlap`）在启动/setLyrics 时打一行明确警告。
+            // 缺省关（不写 `[bind] note` ⇒ 本节零生效，R4 失效安全）。
+            // `note-sound=1`（缺省，R3）：选择键本身也发声（select-and-sing）；
+            // `note-sound=0`：静默选择（= keyswitch 语义，只钉"下一个音符用哪个音素"，本键不发声）。
+            if (_bindNoteLo >= 0 && tone >= _bindNoteLo && tone <= _bindNoteHi && _lyrics.Length > 0) {
+                int noteIdx = MapNoteToIndex(tone, _lyrics.Length);
+                _lyricSelect = noteIdx;   // R9 缺省 hold：选择保持（= CC 选择同一槽）
+                if (_lyricLogDue()) {
+                    Console.Error.WriteLine($"[engine] 歌词选择（Note）{tone} 落在 note 区 [{_bindNoteLo},{_bindNoteHi}]" +
+                                            $"（{_noteMode}）⇒ 音素 #{noteIdx + 1}/{_lyrics.Length}「{_lyrics[noteIdx]}」" +
+                                            (_noteSound
+                                                ? "（note-sound=1：select-and-sing ⇒ 本键也发声 ✓；下一个音符用它 ✓）"
+                                                : "（note-sound=0：静默选择 ⇒ 本键不发声，只钉下一个音符 ✓）"));
+                }
+                if (!_noteSound) return null;   // 静默选择：照 keyswitch 语义只选不唱
+            }
             // **V97：CC 直接选音素** ✓✓ —— 即兴的关键。
             //
             // 原来只有"顺序消耗"（每弹一个音取表里的下一个 ✗）⇒ 想弹哪句必须**按顺序弹到那里** ✗。
@@ -1956,6 +2103,28 @@ public sealed class EngineHost : IDisposable {
                                                                 : "**未命中，走了兜底** ✗✗")));
         }
         return entry;
+    }
+
+    /// <summary>
+    /// **K5 B3**：NoteNumber → 表下标（`[bind] note` 源）。
+    ///
+    /// · `note-mode=region`（缺省，派发 §7 表第三行"区间映射"）：把 `[note-lo, note-hi]` **线性**铺到
+    ///   目标下标区间 `[t0,t1]`（缺省 = 全表 `[0,N−1]`；`note-target` 可覆盖）——
+    ///   `idx = round(t0 + (tone−lo)/(hi−lo) × (t1−t0))`；端点在位（`tone=lo ⇒ t0`、`tone=hi ⇒ t1`）。
+    /// · `note-mode=index`（§3-F2 样例口径）：每个键 = 一行，`idx = clamp(tone − lo, 0, N−1)`。
+    ///
+    /// 结果一律夹进 `[0,N−1]`；调用方已保证 `N>0` 且 `tone ∈ [lo,hi]`。
+    /// </summary>
+    int MapNoteToIndex(int tone, int n) {
+        int lo = _bindNoteLo, hi = _bindNoteHi;
+        if (_noteMode == "index") return Math.Clamp(tone - lo, 0, n - 1);
+        int t0 = _noteTargetLo >= 0 ? _noteTargetLo : 0;
+        int t1 = _noteTargetHi >= 0 ? _noteTargetHi : n - 1;
+        int a = Math.Clamp(Math.Min(t0, t1), 0, n - 1);
+        int b = Math.Clamp(Math.Max(t0, t1), 0, n - 1);
+        if (hi <= lo || b <= a) return Math.Clamp(t0, 0, n - 1);
+        double frac = (double)(tone - lo) / (hi - lo);
+        return Math.Clamp((int)Math.Round(a + frac * (b - a)), a, b);
     }
 
     // ---------------------------------------------------------------- 控制面
@@ -2069,6 +2238,8 @@ public sealed class EngineHost : IDisposable {
                         }
                         Console.Error.WriteLine($"[engine] 歌词表：{_lyrics.Length} 个音素，" +
                                                 $"key switch [{_keySwitchLow}, {_keySwitchHigh}]");
+                        // **K5 B3**：setLyrics 带来 keyswitch ⇒ 此刻才能判 `[bind] note` 与它的区间重叠。
+                        CheckNoteKeySwitchOverlap();
                         await writer.WriteLineAsync(Reply(id, true,
                             JsonSerializer.Serialize(new { count = _lyrics.Length }), null));
                         break;
