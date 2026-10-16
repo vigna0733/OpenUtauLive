@@ -1,23 +1,62 @@
-// K6 S1 —— 最小可见窗口（`clap.gui` / win32，原生 Win32）。
+// K6 S1（可见窗）+ S2（四旋钮控制面）—— `clap.gui` / win32，**原生 Win32**。
 //
-// 边界（任务书 §15 裁定 + 设计轮报告 §5/§6）：
-//   · **Q1 采 A**：原生 Win32，**零第三方依赖**（不使用 ImGui / GDI+ / 任何库）；
-//   · **Q5 UI 只读**：本文件**不接任何 CC / 参数 / 歌词的读写**，只显示静态标题与版本行；
-//   · **线程纪律**：所有回调都是 CLAP 的 `[main-thread]`（宿主窗口泵线程）。
-//     本文件**从不触碰**音频线程、事件环、共享内存（shm）或 rack；
+// 边界（任务书 §15 裁定 + §16 U1 定案 + 设计轮报告 §5/§7）：
+//   · **Q1 采 A**：原生 Win32，**零第三方依赖**（不使用 ImGui / GDI+ / 任何库）。
+//     S2 的控件 = 系统 `TRACKBAR`（Common Controls，`InitCommonControlsEx`）+ 系统 `STATIC`；
+//   · **Q5「UI 只读」仅指文件**（派发文本）：本文件**不写歌词文件、不热载**。S2 的旋钮是
+//     **控制表面**——控制去向 = **等效 CC 事件**（不是文件写）；
+//   · **零新增音路（P 列表条款）**：旋钮 →（UI→音频线程无锁小环 = P0）→ 音频线程在
+//     `process()` 顶部排空 → 复用既有 `PushCc` → 引擎侧既有 CC 路径。**参数表 / 参数 ID
+//     0..4 零变化**（Q16）；**不碰** shm 新通道 / rack / 协议 / 引擎；
+//   · **线程纪律**：所有 CLAP 回调是 `[main-thread]`（宿主窗口泵线程）。UI 线程只写 P0 小环
+//     与 `last_cc` 镜像，**从不**直接写事件环、**从不**触碰音频线程 / shm / rack；
 //   · **entry 分支纪律（K3-P6）**：`plugin.cpp` 只**新增**声明与分支，
 //     legacy / 无 GUI 的行为路径**原语句不动**（S1 之前 = headless 二进制语义）。
-//
-// 结构：`struct PluginGui` 是**纯 POD**（定长数组、无 std 容器、无分配），
-// 由 `plugin.cpp` 的 `struct Plugin` 持有一个成员；音频线程从不引用它。
 #pragma once
+
+#include <atomic>
+#include <cstdint>
 
 #include <clap/clap.h>
 
 namespace oulive {
 
-// 每个插件实例的 GUI 私有状态：**只有宿主 main-thread 读写**。
+// ---------------------------------------------------------------------------
+// K6 S2：P0 —— UI→音频线程的无锁投递（插件**内部**设施；引擎/协议/shm 零改动）
+//
+// 事件环是 SPSC 且**唯一生产者 = 音频线程**（设计轮 §2.2 T2）。UI（宿主 main-thread）
+// 产生的控制**不能**直接写环，必须经这个固定容量的小环投递给音频线程，再由音频线程调用
+// 既有的 `PushCc`。它**不是**新增音路通道：引擎看到的事件与宿主手发同值 MIDI CC 逐字节相同。
+// 生产者 = 宿主 main-thread（控件回调）；消费者 = 音频线程（`process()` 顶部）。
+// ---------------------------------------------------------------------------
+struct GuiCcEvent {
+  int32_t cc = 0;    // CC 号
+  float value = 0;   // 0..1（与 MIDI 路径 `d2/127` 同口径）
+};
+constexpr uint32_t kGuiCcCapacity = 128;  // 必须是 2 的幂
+
+// 一个旋钮的定义：**等效 CC 号** + 参数序号 + 初值。
+// CC 号由 `plugin.cpp` 从 `kCcMap` 填入（CC1→tension / CC11→breathiness /
+// CC2→voicing / CC4→gender），**不在此处写死**，避免与 `kCcMap` 分叉。
+// 数值域：CC 0..127 ↔ 旋钮 0..1（**线性**；引擎 `setMapping` 的 `curve:"linear"` 口径）。
+struct GuiKnob {
+  int32_t cc = -1;             // 等效 CC 号（来自 kCcMap）
+  uint32_t param = 0;          // 参数序号 0..4（仅文档/初值来源）
+  double default_value = 0.5;  // 初值（`kParams[param].def`；**未收到 CC 前**的显示）
+};
+constexpr int kGuiKnobCount = 4;  // MVP 四旋钮（Q2；歌词点选排 S4）
+
 struct PluginGui {
+  PluginGui() {
+    // `last_cc` 用 -1 作"从未收到过"哨兵（float 的 0.0 位模式也是 0，不能当哨兵）。
+    for (int i = 0; i < 128; ++i) last_cc[i].store(-1, std::memory_order_relaxed);
+    for (int i = 0; i < kGuiKnobCount; ++i) {
+      knobs[i].cc = -1;
+      last_sent[i] = -1;  // 该旋钮上一次已发出的原始 CC 值（去重/合并，避免拖动刷爆事件环）
+    }
+  }
+
+  // ---- S1：窗口状态（只有宿主 main-thread 读写）----
   const clap_host_t* host = nullptr;  // 宿主导（用来取 clap_host_gui 报 closed）
   void* hwnd = nullptr;               // 本插件创建的窗口（embedded=子窗 / floating=顶层窗）
   void* parent = nullptr;             // embedded 的父 HWND（set_parent 记下）
@@ -30,6 +69,76 @@ struct PluginGui {
   double scale = 1.0;
   uint32_t width = 0;
   uint32_t height = 0;
+
+  // ---- S2：四旋钮（控件状态；只有 UI 线程读写，`dragging` 除外见下）----
+  GuiKnob knobs[kGuiKnobCount] = {};
+  int knob_count = 0;
+  bool controls_created = false;  // TRACKBAR + 标签已建
+  bool comctl_ready = false;      // InitCommonControlsEx 已调用
+  bool dragging = false;          // UI 线程私有：正在拖某滑条（拖时定时器不回写位置）
+  unsigned timer_id = 0;
+  int last_sent[kGuiKnobCount] = {};  // UI 线程私有：上次已发出的原始 CC 值（去重）
+
+  // ---- S2：P0 投递（UI 写、音频读）+ 自持 CC 镜像（音频写、UI 读）----
+  GuiCcEvent cc_queue[kGuiCcCapacity] = {};
+  std::atomic<uint32_t> cc_write{0};    // UI 生产位
+  std::atomic<uint32_t> cc_read{0};     // 音频消费位
+  std::atomic<uint64_t> cc_pushed{0};   // UI 侧累计（验收诊断）
+  std::atomic<uint64_t> cc_drained{0};  // 音频侧累计（验收诊断）
+  std::atomic<uint64_t> cc_dropped{0};  // 队满丢弃（**不影响音路**，仅诊断）
+  std::atomic<int32_t> last_cc[128];    // 最近自持 CC 原始值 0..127；-1 = 未收到过
+
+  /// UI（main-thread）入队一个 CC。队满丢弃并计数（**绝不阻塞 UI、绝不分配**）。
+  bool PushCcCommand(int32_t cc, float value) {
+    const uint32_t w = cc_write.load(std::memory_order_relaxed);
+    const uint32_t r = cc_read.load(std::memory_order_acquire);
+    if (w - r >= kGuiCcCapacity) {
+      cc_dropped.fetch_add(1, std::memory_order_relaxed);
+      return false;
+    }
+    cc_queue[w & (kGuiCcCapacity - 1)] = GuiCcEvent{cc, value};
+    cc_write.store(w + 1, std::memory_order_release);
+    cc_pushed.fetch_add(1, std::memory_order_relaxed);
+    return true;
+  }
+
+  /// 音频线程排空（**单消费者**）：对每个事件回调 `fn(cc, value)`；返回排空的事件数。
+  template <typename Fn>
+  uint32_t DrainCc(Fn&& fn) {
+    uint32_t r = cc_read.load(std::memory_order_relaxed);
+    const uint32_t w = cc_write.load(std::memory_order_acquire);
+    uint32_t n = 0;
+    while (r != w) {
+      const GuiCcEvent& e = cc_queue[r & (kGuiCcCapacity - 1)];
+      fn(e.cc, e.value);
+      ++r;
+      ++n;
+    }
+    if (n != 0) {
+      cc_read.store(r, std::memory_order_release);
+      cc_drained.fetch_add(n, std::memory_order_relaxed);
+    }
+    return n;
+  }
+
+  /// 记下最近一次经**既有 CC 通道**（MIDI 或 UI）看到的 CC 值（音频线程写、UI 读）。
+  static void NoteCc(PluginGui* g, int32_t cc, float value01) {
+    if (!g || cc < 0 || cc >= 128) return;
+    float v = value01;
+    if (v < 0.0f) v = 0.0f;
+    if (v > 1.0f) v = 1.0f;
+    const int32_t raw = static_cast<int32_t>(v * 127.0f + 0.5f);
+    g->last_cc[cc].store(raw, std::memory_order_relaxed);
+  }
+
+  /// 读最近自持 CC 原始值（UI 显示）。返回 false = 从未收到过。
+  static bool LastCc(const PluginGui* g, int32_t cc, int32_t* raw) {
+    if (!g || cc < 0 || cc >= 128) return false;
+    const int32_t v = g->last_cc[cc].load(std::memory_order_relaxed);
+    if (v < 0) return false;
+    if (raw) *raw = v;
+    return true;
+  }
 };
 
 // 从 `clap_plugin_t` 取本实例的 GUI 状态（由 plugin.cpp 提供实现；回调无需看见 struct Plugin）。
@@ -39,6 +148,10 @@ using GuiLogFn = void (*)(const char* format, ...);
 
 // plugin.cpp 在实例化时登记一次：①状态取回；②日志通道。
 void GuiInstall(GuiStateFn state_fn, GuiLogFn log_fn);
+
+// **K6 S2**：plugin.cpp 在实例化时把四旋钮定义（等效 CC 号来自 `kCcMap`、初值来自
+// `kParams`）交给 GUI 模块（`create()` 建控件时用）。
+void GuiSetKnobs(PluginGui* gui, const GuiKnob* knobs, int count);
 
 // CLAP 扩展表（`clap.gui`）。`plugin.cpp::PluginGetExtension` 在 `CLAP_EXT_GUI` 分支返回它。
 const clap_plugin_gui_t* GuiExtensionTable();

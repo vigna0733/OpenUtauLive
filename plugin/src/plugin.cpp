@@ -1325,6 +1325,9 @@ void PushNote(Plugin* self, int32_t type, int32_t key, int32_t channel, float ve
 }
 
 void PushCc(Plugin* self, int32_t cc, float value, int64_t when) {
+  // **K6 S2**：把最近 CC 值记进插件**自持**镜像（UI 显示用；**非引擎查询**）。
+  // 音频线程写、UI 线程读（原子）；MIDI 与 UI 两条来源都经这里 ⇒ 显示口径一致。
+  oulive::PluginGui::NoteCc(&self->gui, cc, value);
   ou_live_event_t ev{};
   ev.type = OU_LIVE_EV_CC;
   ev.a = cc;              // CC 号
@@ -1435,6 +1438,22 @@ clap_process_status PluginProcess(const clap_plugin_t* plugin, const clap_proces
   self->next_sample_time.store(pos);
   self->shm.SetPlayhead(pos);
   self->process_calls.fetch_add(1);
+
+  // **K6 S2**：排空 UI→音频线程的 CC 投递（P0 小环）。UI（宿主 main-thread）产生的旋钮
+  // CC 在这里由**音频线程**交给既有的 `PushCc` —— 与宿主手发 MIDI CC 完全同一条道
+  // （零新增音路；引擎侧零改动）。`shm` 未开时先积压、不丢、不崩。
+  if (self->shm.IsOpen()) {
+    static std::atomic<uint32_t> logged_gui_cc{0};
+    self->gui.DrainCc([self, pos](int32_t cc, float value) {
+      const int raw = static_cast<int>(value * 127.0f + 0.5f);
+      // 有界日志（音频线程内只打前若干条，避免拖动刷屏）。**`gui→cc` 行 = PushCc 被调的直接证据**。
+      if (logged_gui_cc.fetch_add(1, std::memory_order_relaxed) < 64) {
+        LogLine("[plugin] gui→cc ch=%d value=%d norm=%.6f when=%lld", cc, raw,
+                static_cast<double>(value), static_cast<long long>(pos));
+      }
+      PushCc(self, cc, value, pos);
+    });
+  }
 
   // **V78：安全网 —— "一个键都没按住，就不该有任何声音"** ✓
   //
@@ -1918,6 +1937,17 @@ const clap_plugin_t* FactoryCreate(const clap_plugin_factory_t*, const clap_host
   // 无 GUI 行为路径不受影响（宿主不查 clap.gui ⇒ 这些字段不会被触碰）。
   oulive::GuiInstall(&PluginGuiState, &LogLine);
   self->gui.host = host;
+  // **K6 S2**：把四旋钮定义交给 GUI 模块 —— **等效 CC 号来自 `kCcMap`**（不写死，避免分叉），
+  // 初值来自 `kParams` 默认（未收到 CC 前的显示）。**参数表 / 参数 ID 0..4 零变化**（Q16）。
+  {
+    oulive::GuiKnob knobs[oulive::kGuiKnobCount] = {};
+    for (int i = 0; i < oulive::kGuiKnobCount; ++i) {
+      knobs[i].cc = kCcMap[i].cc;
+      knobs[i].param = kCcMap[i].param;
+      knobs[i].default_value = kParams[kCcMap[i].param].def;
+    }
+    oulive::GuiSetKnobs(&self->gui, knobs, oulive::kGuiKnobCount);
+  }
   for (int i = 0; i < kParamCount; ++i) self->params[i].store(kParams[i].def);
 
   self->plugin.desc = &kDescriptor;

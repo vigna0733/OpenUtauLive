@@ -4361,3 +4361,112 @@ dotnet run --project tools\OuLive.SynthSpike -c Release --no-build -- --voiceban
 > D121/D122/D123 等历史条目一字不动（承接 v18…v33）。
 
 **命令 / 产物**：实现 `plugin/src/gui/plugin_gui.{h,cpp}` + `plugin/src/plugin.cpp`（只增）+ `plugin/CMakeLists.txt`（1 行）；离线冒烟 `artifacts/k6s1/gui_smoke.cpp` + `artifacts/k6s1/build-smoke.ps1` + `artifacts/k6s1/shot.ps1` + raw `artifacts/k6s1/smoke.txt` / `smoke-plugin.log` / `win-embedded.png` / `win-floating.png`；K 锚重跑 `artifacts/k6s1/reg.ps1` + raw `artifacts/k6s1/k6s1-reg-*.txt`；classic 锚 `artifacts/k6s1/k6s1-classic-anchor.txt` + `k6s1-classic.wav`；文档 `docs/07` §十一（含 **偏差表 v34**）。
+
+---
+
+## V124 · K6 S2：**四旋钮控件**（tension/breathiness/voicing/gender）+ P0 UI→音频线程投递 —— **S2 控件批**
+
+**依据**：`tasks/K6-插件UI.md` §15 裁定（**Q1=A 原生 HWND** / **Q5「UI 只读」仅指文件**——S2 旋钮是控制表面 / **Q2=MVP 四旋钮+状态**）+ §16（**U1 定案 = embedded**）+ 设计轮报告 `artifacts/k6-design-proposal.md` §5（P0 投递 / P1 四旋钮 / 「零新增音路」条款）与 §7.1（**S2 = P0 投递设施 + P1 四旋钮**）。基线 HEAD `ac19433`（K6 状态板：U1 定案 → S2 派发；`7dbba3a` U1 定案）。**本轮 = S2 控件批**；S3 状态显示 / S4 歌词点选 / `S1-VST3`（clap-wrapper）**不在本轮**。
+
+### 边界（本轮红线自查）
+
+- `plugin/src` 内**只有 3 处改动**（**表外零 diff**）：`plugin/src/gui/plugin_gui.{h,cpp}`（S1 尖峰文件→S2 控件落点）+ `plugin/src/plugin.cpp`（**只增 30 行**：PushCc 镜像 1 行 / process 排空 +16 / FactoryCreate 旋钮表 +11，**0 删除**）。
+- **未新建子文件**：S2 控件落在 S1 的 `plugin/src/gui/` 两文件内 —— 新建 `.cpp/.h` 必须改 `plugin/CMakeLists.txt`，即违反本轮"**`plugin/src` 外零 diff**"红线；故 S2 复用 S1 已入 CMake 的 gui 文件（派发文本允许"新增子文件"，此处以**更强的零 diff 约束**为准，报告自明）。
+- **`plugin/CMakeLists.txt` 未动**：S2 控件用系统 `TRACKBAR`（Common Controls）⇒ 只在本文件里 `#pragma comment(lib, "comctl32.lib")`（**保持 `plugin/src` 外零 diff**）。
+- **legacy / 无 GUI 行为路径原语句不动**（K3-P6 纪律；`git diff -- plugin/src/plugin.cpp` 全为 `+` 行）；**参数表 / 参数 ID 0..4 零变化**（Q16）。
+- **零新增音路**：UI 旋钮 →（插件内部无锁小环 P0）→ 音频线程 `process()` 顶部排空 → **复用既有 `PushCc`** → 引擎既有 CC 路径；**`engine/ shared/ kernels/` 零 diff**（引擎一行不改）；**不碰** shm 新通道 / rack / 协议。
+- `tools/ scripts/` 零 diff；`docs/10/11/12` 零 diff；`tasks/K6-插件UI.md` 正文 / §15 / §16 不动。
+
+### 步骤 1 · 实现（文件:行）
+
+| 面 | 落点 |
+|---|---|
+| **P0 无锁投递（UI→音频）** | `plugin_gui.h:32-36`（`GuiCcEvent` / `kGuiCcCapacity=128`）、`plugin_gui.h:83-114`（`cc_queue` + `std::atomic` 读写位 + `PushCcCommand`（队满丢弃计数）/ `DrainCc`（单消费者模板）） |
+| **自持 CC 镜像（显示用，非引擎查询）** | `plugin_gui.h:89`（`last_cc[128]`，-1=未收到）、`plugin_gui.h:125-142`（`NoteCc`/`LastCc`）；**音频线程写**在 `plugin.cpp:1327-1329`（`PushCc` 首行） |
+| **排空点（音频线程）** | `plugin.cpp:1442-1457`（`process()` 顶部：`if (shm.IsOpen()) gui.DrainCc(...)` → 有界日志 `gui→cc` → `PushCc`） |
+| **四旋钮定义（CC 号来自 `kCcMap`）** | `plugin.cpp:1940-1950`（FactoryCreate：CC 号取 `kCcMap`、初值取 `kParams` ⇒ **不写死**）；GUI 侧 `plugin_gui.h:42-47`（`GuiKnob` / `kGuiKnobCount=4`）、`plugin_gui.cpp:572-582`（`GuiSetKnobs`） |
+| **Common Controls 初始化** | `plugin_gui.cpp:333-341`（`InitCommonControlsEx(ICC_BAR_CLASSES)`，幂等） |
+| **系统 TRACKBAR（×4）** | `plugin_gui.cpp:247-259`（`CreateTrackbar`：`msctls_trackbar32`、`TBM_SETRANGE` 0..127、`TBM_SETPOS`） |
+| **布局（嵌入重排）** | `plugin_gui.cpp:44-45`（基尺寸 **320×200**）、`plugin_gui.cpp:95-133`（`LayoutChildren`：标题 / 四行旋钮 / 模式行，随客户区重排） |
+| **控制链（等效 CC）** | `plugin_gui.cpp:200-222`（`WM_HSCROLL`：`TBM_GETPOS` → 原始值 → 去重 → `NoteCc` + `PushCcCommand`）、`plugin_gui.h:80` / `plugin_gui.cpp:263-266`（`last_sent[]` 去重/合并，U-5） |
+| **数值标签（短名+数值）** | `plugin_gui.cpp:147-155`（`SetKnobValueText`：`归一化 (原始CC值)`）、`plugin_gui.cpp:383-388`（创建时短名 `tension (CC1)` 等） |
+| **自持值刷新（含手发 MIDI CC）** | `plugin_gui.cpp:166-179`（`RefreshAllKnobs`，120 ms `WM_TIMER`；拖动时不回写） |
+| **销毁全释放** | `plugin_gui.cpp:262-284`（`DestroyGui`：`KillTimer` + `DestroyWindow`（子控件随父销毁）+ `UnregisterClass` + 复位 `last_sent`） |
+| **终审②（S1 遗留）SetParent 回滚** | `plugin_gui.cpp:461-486`（失败判据改 `GetParent()==parent`；失败时 `SetWindowLongPtr` **回滚已改样式**） |
+| **取值/显示口径** | 引擎 `EngineHost.cs:1514-1515`（`CcTarget`→`ApplyLiveParam(target, ev.Value)`，value 即 0..1）；`plugin.cpp:75`（`kCcMap`）+ `:1285-1297`（setMapping `curve:"linear"`）⇒ **CC n ↔ n/127 线性** |
+
+### 步骤 2 · 控制通实证（离线；`artifacts/k6s2/gui_smoke.cpp`，不入库）
+
+> 仪器加载**本轮构建的** `plugin/build/Release/ou_live_clap.clap`，走同一套 CLAP ABI：激活（建共享内存；**不设 `OULIVE_ENGINE_EXE`** ⇒ 无引擎消费事件环）→ `clap.gui` create embedded → `set_parent` → `show`。
+> 模拟宿主：找到插件窗内的 **4 个系统 `TRACKBAR`**，拨到 32 / 64 / 96 / 127 并**发 `WM_HSCROLL`**（`TB_THUMBTRACK`+`TB_ENDTRACK`，宿主拖动滑条的同一条消息）；随后**调用 `process()`**（= 音频线程）在同一块里先排空 UI 的 4 个 CC（`drain→PushCc`），再处理**同值 MIDI CC**（`CLAP_EVENT_MIDI` 0xB0）。
+> **对拍 = 直接读共享内存事件环的真实字节**（`OpenFileMapping` 同进程按 pid 命名）。
+> raw：`artifacts/k6s2/smoke.txt`（stdout）、`smoke-plugin.log`（插件日志，`OULIVE_LOG_PATH` 由 `run-smoke.ps1` 在**父进程**设好）；截图 `artifacts/k6s2/win-embedded-s2.png`。
+
+| 检查 | 结果 |
+|---|---|
+| `get_extension(CLAP_EXT_GUI)` / `is_api_supported(win32, embedded/floating)` / `get_preferred_api` | ✅ 非空 / true·true / win32（cocoa→false） |
+| 窗口内系统 `TRACKBAR` 数 | ✅ **4**（四旋钮） |
+| 名称标签 | ✅ `tension (CC1)` … `gender (CC4)` |
+| **控制通实证（对拍）** | ✅ 本块事件环新增 **8** 条（4 UI + 4 MIDI）；**CC1/CC11/CC2/CC4 各一值：`UI{type=3 a=… b=0 v=… t=0}` 与 `MIDI{…}` 24 字节 `memcmp` == 0 ⇒ 逐字节相同** |
+| **`gui→cc` 日志** | ✅ 4 条 `[plugin] gui→cc ch=1 value=32` / `ch=11 value=64` / `ch=2 value=96` / `ch=4 value=127`（PushCc 被调的直接证据） |
+| destroy 后实例存活 | ✅ `CLAP_EXT_PARAMS` 仍可用、`count=5`（**参数表零变化**） |
+
+### 步骤 3 · GDI / handle 无泄漏 + 关窗全释放（S2-c / S2-d）
+
+- 仪器内 **52 次 create / 52 次 destroy**（含 **50 次开/关循环**，**每次 create 都建 4 个 TRACKBAR + 标签**）。
+- 循环 raw（`smoke.txt`）：**GDI 句柄 before=9 after=9（delta=0）**；USER before=15 after=14（delta=−1）。
+- **控件句柄断言**：`destroy` 后 `EnumThreadWindows`+`EnumChildWindows` 递归扫描 ⇒ **无残留 `OuLiveGuiWnd_` 窗口、无残留 `msctls_trackbar32`**。
+- 机制：窗口类**每实例唯一、destroy 注销**；控件全用系统控件（**不 NewBrush / NewFont**）；`KillTimer` 配对。
+
+### 步骤 4 · K 锚零 diff 全量重跑（照 S1 清单）
+
+> 脚本 `artifacts/k6s2/reg.ps1`（逐字镜像 `artifacts/k6s1/reg.ps1`，输出改标签 `k6s2`）；raw `artifacts/k6s2/k6s2-reg-*.txt`。判定 = 与 S1 raw **逐字节 / 逐位**对照（差异仅：脚本路径、`git=<HEAD>`、引擎侧**计时 / pid / 端口**等既有非确定项）。
+
+| 锚 | 结果 | 证据（raw） |
+|---|---|---|
+| ABI 25/25 | ✅ `ABI 校验通过：25 项全部一致`（与 S1 raw **IDENTICAL**） | `k6s2-reg-abi.txt` |
+| 跨语言端到端 | ✅ `跨语言端到端验证通过`；`欠载块 0` / `underrun_count 0` | `k6s2-reg-crosslang.txt` |
+| selftest 双态 | ✅ classic / new 均 `== 自检通过 ==`、`欠载块 0` | `k6s2-reg-selftest-{classic,new}.txt` |
+| k3b 8/8 | ✅ `全部场景逐位相等（8/8）` | `k6s2-reg-k3b.txt` |
+| k3 驱动 | ✅ `b2159cc8…` 顺序分窗逐位、`7f375629…` 回跳逐位（与 S1 同 sha） | `k6s2-reg-driver.txt` |
+| k4a 两源 | ✅ 全锚逐位（`b2159cc8…/1de29ce4…/17e20a08…/aa95c843…/5c62fc07…/ef95fffb…`，与 S1 同） | `k6s2-reg-k4a-{synth,real}.txt` |
+| convert-stereo 两态 | ✅ `转换自检通过 ✓`（classic `1672dfed…`、new `e9ff050f…`，与 S1 同 sha） | `k6s2-reg-conv-{classic,new}.txt` |
+| assert-equal | ✅ `→ 逐位相等 ✓`（`b2159cc8…`） | `k6s2-reg-aeq.txt` |
+| assert-reset | ✅ `→ 逐位相等 ✓` | `k6s2-reg-areset.txt` |
+| classic 锚 `ecd3baee…301b` | ✅ **MATCH=True**（data sha256 `ecd3baee…301b`；whole-file `2c0269e5…` == S1） | `k6s2-classic-anchor.txt` + `k6s2-classic.wav` |
+| clap_check | ✅ `CLAP 壳通过`（见步骤 5） | `k6s2-reg-clap.txt` |
+| 引擎 legacy/new-format 载入 capture | ✅ 12 例均落盘（`artifacts/k5b1-k6s2-*.err`） | `k6s2-reg-capture.txt` |
+
+⇒ **UI 控件（TRACKBAR → 等效 CC）未改变任何声音产物**（K 锚全绿；引擎/协议/shm 零改动）。
+
+### 步骤 5 · clap_check 不回归
+
+- `ou_live_clap_check.exe ou_live_clap.clap 2`：`== 结论：CLAP 壳通过（可加载、端口齐备、能出声、上报 PDC、参数与状态可用）==`（`k6s2-reg-clap.txt`）。
+- 迷你宿主**从不查 `clap.gui`** ⇒ headless 行为不变；S2 新增的 GUI 资源只在 `create/destroy` 与 `process()` 的 P0 排空点触达，`init/activate/state` 路径**零触碰**（U-7）。`process()` 的排空受 `shm.IsOpen()` 保护，未激活时**不崩、不刷事件**。
+
+### 边界与白名单
+
+- 白名单：`plugin/src/gui/{plugin_gui.h,plugin_gui.cpp}`、`plugin/src/plugin.cpp`（**只增**）、`docs/04`（本 V124）、`docs/07`（§十一：§11.2/§11.3 定案行 + **§11.4/§11.5**）。
+- **实测零 diff**：`git diff --stat HEAD -- engine shared tools scripts kernels docs/10-新合成核设计.md docs/11-新引擎协作流程.md docs/12-引擎原理通俗版.md` **全空**。
+- **`plugin/src` 之外零 diff**（含 `plugin/CMakeLists.txt` **未动** ⇒ comctl32 用 `#pragma comment`）；`tasks/` 正文不动。
+- **参数表 / 参数 ID 零变化**（`plugin.cpp` 的 `kParams` 与 ids 0..4 未动；VST3 分发 Q16 预埋）。
+
+### 构建指纹（**机本标识**）
+
+| 文件 | 大小 | sha256 | 备注 |
+|---|---|---|---|
+| `plugin/build/Release/ou_live_clap.clap` | **150 528 B** | `1DDF0C4C820ED5D6EA889B382B48A674F00B1877FA8A2564481DA81DCB8D5A2A` | S2 新构建（S1 基线 `4AE4E5D5…` / 145 920 B） |
+| `artifacts/fl-deploy/ou_live_clap.clap` | 150 528 B | 同上 | 部署 stage 已刷（机本，不入 git） |
+| `OuLive.Engine*.{exe,dll}` 等 .NET 件 | 不变 | `5BA4322C…` 等（B3 链） | **本轮未重编引擎** |
+
+> **MSVC PE 非重建可复现（D113 场教训）**：上表 sha 为**本机标识**（同一源码多次 link 得不同 sha、大小一致）；回归判定一律以 **K 锚 sha / 互相对照**为准，**不以 `clap` 二进制 sha 跨机（或跨重建）比对**。
+
+### B5 ✓（只加）：偏差表 v34 → **v35**（D126–D127）
+
+**D126** **U1（嵌入 vs 浮窗）定案 = 嵌入（embedded）**：owner FL 实测 —— 窗口嵌在 FL 的插件面板内部，`set_parent` 被调用，`WS_CHILD + SetParent` 形态在 FL / Fruity Wrapper 上成立。⇒ **S2 起按嵌入形态设计**（随面板尺寸工作、无独立标题栏）；C 外部面板兜底**降为纯备档**。定案处：`docs/07` §11.2（S1-2 行）/ §11.3（**⑥ 定案行**）；**回填 D125 槽位**（同一声明，不另开条目）。
+
+**D127** **S2 四旋钮控件落定（P0 投递 + P1 四旋钮）+ SetParent 回滚修复**：① 四旋钮 = 系统 `TRACKBAR`（Common Controls）×4 + 静文字标签（短名+数值），基尺寸 **320×200**、嵌入随面板重排（`WM_SIZE`/`WM_TIMER`）；② **零新增音路**——UI→音频线程 **P0 无锁小环**（`DrainCc` 在 `process()` 顶部）→ **复用既有 `PushCc`** 发**等效 CC**（`kCcMap`：CC1/11/2/4）⇒ 引擎/协议/shm **零改动**；**参数表 / 参数 ID 0..4 零变化**；③ **对拍实证**：四通道各一值，UI 事件与手发 MIDI CC 落环**24 字节逐字节相同**（真实事件环字节）；`gui→cc` 日志为 PushCc 被调的直接证据；**去重/合并**（值不变不发，U-5）；④ **显示值 = 插件自持最近 CC 值**（`last_cc` 镜像，非引擎查询；MIDI 与 UI 两源同口径）；⑤ **GDI 含 TRACKBAR 50 循环 delta=0**、关窗/销毁控件句柄全释放；⑥ **S1 终审②修复**：`GuiSetParent` 失败时**回滚已改窗口样式**（判据改 `GetParent()==parent`，不再用"原父窗为空时也返回 NULL"的 `!SetParent(...)` ⇒ 原判据在本机 `embedded` 上**曾有可能误判**，现按权威判据修正）。
+
+> D124/D125 等历史条目一字不动（承接 v18…v34）；**D125 的"槽位"由 D126 回填**。
+
+**命令 / 产物**：实现 `plugin/src/gui/plugin_gui.{h,cpp}`（S1→S2）+ `plugin/src/plugin.cpp`（**只增 30 行**）；离线冒烟 `artifacts/k6s2/gui_smoke.cpp` + `build-smoke.ps1` + `run-smoke.ps1`（隔离日志并在进程外断 `gui→cc`）+ `shot.ps1`；raw `artifacts/k6s2/smoke.txt` / `smoke-plugin.log` / `win-embedded-s2.png`；K 锚 `artifacts/k6s2/reg.ps1` + raw `artifacts/k6s2/k6s2-reg-*.txt`；classic 锚 `artifacts/k6s2/k6s2-classic-anchor.txt` + `k6s2-classic.wav`；文档 `docs/07` §11.2/§11.3/§11.4/§11.5（含 **偏差表 v35**）。
