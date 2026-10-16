@@ -175,6 +175,35 @@ public static class Program {
         return Math.Max(0, ms) / 10;
     }
 
+    /// <summary>
+    /// **K4a**：离线 new 态的实时参数源 —— 与实时 <c>EngineHost.ApplyParamsFromEnv</c> / <c>--params</c>
+    /// **同一取值域与同一「缺省不重置」语义**：
+    ///   ① 起步 = <c>--params "tension,breathiness,voicing,gender"</c>（缺省 0.5/0.5/1.0/0.5 = 中性）；
+    ///   ② 再用 <c>OULIVE_PARAMS="tension=…,…"</c> 覆盖（环境变量 = 实时初值那条路，手动值优先）。
+    /// 这样 `OULIVE_PARAMS="tension=0.95"` 的引擎离线渲染才能与尖峰同参渲染逐位对照（N3）。
+    /// 只用于 new 态（classic 的 spec.Live 保持 null ⇒ classic 逐字节不变，N4）。
+    /// </summary>
+    static LiveParams BuildOfflineLiveParams(Options o) {
+        var live = new LiveParams { BendCents = o.LiveBendCents };
+        live.Set("tension", o.Params[0]);
+        live.Set("breathiness", o.Params[1]);
+        live.Set("voicing", o.Params[2]);
+        live.Set("gender", o.Params[3]);
+        string? spec = Environment.GetEnvironmentVariable("OULIVE_PARAMS");
+        if (!string.IsNullOrWhiteSpace(spec)) {
+            foreach (string item in spec.Split(',', StringSplitOptions.RemoveEmptyEntries)) {
+                int eq = item.IndexOf('=');
+                if (eq <= 0) continue;
+                string key = item[..eq].Trim().ToLowerInvariant();
+                if (double.TryParse(item[(eq + 1)..].Trim(), System.Globalization.NumberStyles.Float,
+                        System.Globalization.CultureInfo.InvariantCulture, out double value)) {
+                    live.Set(key, value);
+                }
+            }
+        }
+        return live;
+    }
+
     static int RunRenderRange(Options options) {
         // K3 §12 裁K3 · P5：离线连音（new 态）走独立方法（复用 Transition 全链）。
         if (!string.IsNullOrEmpty(options.Legato)) return RunRenderRangeLegato(options);
@@ -272,9 +301,13 @@ public static class Program {
                 LoopFadeFrames = Math.Max(0, EnvMs("OULIVE_LOOP_FADE_MS", 120)) / 10,             // V92 ✓
                 // **V96**：实时参数容器 —— 用 `--live-bend` 时把弯音写进去，
                 // 走的就是插件弯音事件那条路 ✓（这样"弯音有没有作用到音高"可以被客观验证 ✓）
-                Live = options.LiveBendCents != 0
-                    ? new LiveParams { BendCents = options.LiveBendCents }
-                    : null,
+                // **K4a**：new 态时同一容器还承载**四个音色参数**（`--params` 起步 + `OULIVE_PARAMS` 覆盖）
+                // ⇒ 离线 new 渲染与实时 new 逐帧读同一份 LiveParams（N3 一致性前提）。
+                Live = options.SynthKernel?.Enabled == true
+                    ? BuildOfflineLiveParams(options)
+                    : (options.LiveBendCents != 0
+                        ? new LiveParams { BendCents = options.LiveBendCents }
+                        : null),
             };
             var renderer = new NoteRenderer(analyzed, cfg, spec);
             using var stream = options.SynthKernel?.CreateStream(renderer) ?? new ClassicNoteStream(renderer, 1);
@@ -413,6 +446,13 @@ public static class Program {
         var buf = new PFrame[chain.Length];
         for (int i = 0; i < chain.Length; i++) {
             buf[i] = mod != null ? mod.Modulate(chain[i], i, i * frameSec) : chain[i];
+        }
+        // **K4a**：四参数特征域 Shaper（Push 前；与实时 new 的 FrameAt 同一处语义）。
+        // 中性时 Shaper 直接返回 ⇒ 现有 legato 锚逐位不变。
+        {
+            var live = BuildOfflineLiveParams(options);
+            var fp = new FeatureParams(live.Tension, live.Breathiness, live.Voicing, live.Gender);
+            if (!fp.IsNeutral) new FeatureShaper().Shape(buf, fp);
         }
         kernel.Push(buf);
         int total = 0;

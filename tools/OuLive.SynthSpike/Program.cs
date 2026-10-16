@@ -147,6 +147,20 @@ internal sealed class Options {
     /// <summary>`--convert-stereo` 的输出路径。</summary>
     public string? ConvertStereoOut;
 
+    // ---------------- K4a（四参数映射；任务书 tasks/K4a-四参数映射.md）
+    /// <summary>`--params "tension=0.95,breathiness=0.3,…"`：四参数初值（键值式，0..1；不传 = 中性）。</summary>
+    public FeatureParams FeatureParams = FeatureParams.Neutral;
+    /// <summary>`--params` 是否被**显式**指定（未指定 = 不构造 Shaper ⇒ 零代码路径，K0–K3b 锚逐位不变）。</summary>
+    public bool ParamsSet;
+    /// <summary>`--k4a-report`：跑 N1（中性恒等 sha 锚表）+ N2（四参数方向量测矩阵）。</summary>
+    public bool K4aReport;
+    /// <summary>`--k4a-ab`：生成"四参数各一 vs neutral"的成对听感素材（N6；只产素材，听感归所有者）。</summary>
+    public bool K4aAb;
+    /// <summary>`--k4a-dump-frame-ap &lt;out-csv&gt;`：**breathiness 的 PFrame 特征层 dump**（裁K4a-1 §10 #2）。
+    /// 在 Shaper 之后、核 `Push` 之前逐帧读 `PFrame.Ap` ⇒ **不依赖输出 pyin/ap 估计**（R-31/D105 教训）。
+    /// 同场附 `tension/gender/voicing` 对照行（证明 ap 只被 ap 通道改变）。</summary>
+    public string? K4aDumpFrameAp;
+
     /// <summary>浅拷贝（爬梯轮用它为第二音源造一份独立的参数快照，不改动全局 <see cref="Program.Opt"/>）。</summary>
     internal Options Clone() => (Options)MemberwiseClone();
 }
@@ -221,6 +235,9 @@ public static class Program {
         if (_opt.K2Ab) return ReportK2.Ab(ctx);
         if (_opt.K3DriverSelfTest) return ReportK3.DriverSelfTest(ctx);
         if (_opt.K3bReport) return ReportK3b.Run(ctx);
+        if (_opt.K4aReport) return ReportK4a.Run(ctx);
+        if (_opt.K4aAb) return ReportK4a.Ab(ctx);
+        if (_opt.K4aDumpFrameAp != null) return ReportK4a.DumpFrameAp(ctx);
         return SingleRun(ctx);
     }
 
@@ -374,6 +391,10 @@ public static class Program {
                 case "--k3bp-preroll-frames": o.K3bpPrerollFrames = int.Parse(Value("--k3bp-preroll-frames") ?? "6"); break;
                 case "--k3bp-window-ms": o.K3bpWindowMs = double.Parse(Value("--k3bp-window-ms") ?? "80"); break;
                 case "--k3bp-cons-ms": o.K3bpConsMs = double.Parse(Value("--k3bp-cons-ms") ?? "-1"); break;
+                case "--params": o.FeatureParams = ParseFeatureParams(Value("--params") ?? ""); o.ParamsSet = true; break;
+                case "--k4a-report": o.K4aReport = true; break;
+                case "--k4a-ab": o.K4aAb = true; break;
+                case "--k4a-dump-frame-ap": o.K4aDumpFrameAp = Value("--k4a-dump-frame-ap"); break;
                 case "--k3b-step": {
                     int at0 = Array.IndexOf(args, "--k3b-step");
                     if (args.Length < at0 + 3) throw new ArgumentException("--k3b-step 需要两个参数：\"<wav>,<from>,<to>\" ×2");
@@ -396,6 +417,7 @@ public static class Program {
         }
         if (!o.Help && !o.Report && !o.ListAliases && !o.K1Report && !o.K1Ab && !o.K1Stats && !o.K1Ladder && !o.K1cProbe
             && !o.K1cContinuity && !o.K2Report && !o.K2Ab && !o.K3DriverSelfTest && !o.K3bReport && !o.K3bLive
+            && !o.K4aReport && !o.K4aAb && o.K4aDumpFrameAp == null
             && o.Legato == null && o.ConvertStereoIn == null && o.K3bStepA == null && o.K3bpNotes == null) {
             if (o.Synth is not ("classic" or "pulse" or "harmonic")) {
                 throw new ArgumentException("必须指定 --synth {classic,pulse,harmonic}");
@@ -418,6 +440,31 @@ public static class Program {
         return s.StartsWith("0x", StringComparison.OrdinalIgnoreCase)
             ? Convert.ToUInt64(s[2..], 16)
             : ulong.Parse(s);
+    }
+
+    /// <summary>
+    /// **K4a**：`--params "tension=0.95,breathiness=0.3,voicing=0.8,gender=0.6"`（键值式，0..1）。
+    /// 从**中性**起步 ⇒ 只覆盖写出的键（未写 = 中性）——这正是"缺省值不重置"的落地。
+    /// </summary>
+    internal static FeatureParams ParseFeatureParams(string spec) {
+        var p = FeatureParams.Neutral;
+        double t = p.Tension, br = p.Breathiness, v = p.Voicing, g = p.Gender;
+        foreach (string item in spec.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)) {
+            int eq = item.IndexOf('=');
+            if (eq <= 0) continue;
+            string key = item[..eq].Trim().ToLowerInvariant();
+            if (!double.TryParse(item[(eq + 1)..].Trim(), System.Globalization.NumberStyles.Float,
+                    System.Globalization.CultureInfo.InvariantCulture, out double value)) continue;
+            value = Math.Clamp(value, 0.0, 1.0);
+            switch (key) {
+                case "tension": t = value; break;
+                case "breathiness": br = value; break;
+                case "voicing": v = value; break;
+                case "gender": g = value; break;
+                default: throw new ArgumentException($"--params 未知键「{key}」（可用 tension/breathiness/voicing/gender）");
+            }
+        }
+        return new FeatureParams(t, br, v, g);
     }
 
     static void PrintHelp() {
@@ -480,6 +527,10 @@ public static class Program {
               --k3bp-preroll-frames <N>  预卷帧数（默认 6 = 引擎 OULIVE_PREROLL_MS 缺省）
               --k3bp-window-ms <ms>      morph 窗地板（默认 80 = T12-160 = 8 帧）
           --convert-stereo <in> <out>  R11：正规 RIFF walk 读入（JUNK/fact 前缀块 + 立体声平均）→ 写 mono float32
+          --params "tension=..,breathiness=..,voicing=..,gender=.."  K4a：四参数初值（0..1；不传 = 中性 ⇒ 零代码路径）
+          --k4a-report           K4a：N1（中性恒等 sha 锚表）+ N2（四参数方向量测矩阵，真实音源）
+          --k4a-ab               K4a：生成"四参数各一 vs neutral"成对听感素材（N6）
+          --k4a-dump-frame-ap <out-csv>  K4a（裁K4a-1）：breathiness 五档的 **PFrame 特征层 ap dump**（Shaper 后 / Push 前；不依赖输出分析）+ tension/gender/voicing 对照行
           --k1-ladder-alt-voicebank <dir>   爬梯报告一并测量的第二音源目录（默认不测）
           --k1-ladder-alt-lyric <别名>      第二音源别名
           --k1-ladder-alt-lyric-file <文件> 第二音源别名文件（UTF-8）
@@ -673,7 +724,8 @@ public static class Program {
                                     whole ? chain.Length + 4 : Math.Max(4, chunk + 4), 1.0, CliGain,
                                     _opt.AmpConvention == "sqrt");
         try {
-            return Harness.RenderChain(kernel, chain, cfg.HopSize, rate, whole, chunk, mod);
+            var shaper = _opt.ParamsSet ? new FeatureShaper() : null;
+            return Harness.RenderChain(kernel, chain, cfg.HopSize, rate, whole, chunk, mod, shaper, _opt.FeatureParams);
         } finally {
             kernel.Dispose();
         }

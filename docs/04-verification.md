@@ -3420,3 +3420,227 @@ B4-T1 `artifacts\k3bx\run-b4t1.ps1`；窗内量 `--k3b-step`（`artifacts\k3bx\s
 **D100** 实时连音 morph 窗**清音帧守卫（类别守卫）**：`Transition.ComposeFrame` 三处源头 f0 判据——**任一为 unvoiced（≤40 Hz）⇒ morph 帧不声明浊音（f0=0）**；修复 K3bp 现场"morph 窗把清辅音头（+ 被窗替换的清音帧）声明为浊音帧 ⇒ 核噪声路以大增益爆 ~10 kHz"的衔接爆音。**不改** kernels/Dsp/窗长/释出/LEGATO 缺省/classic；离线只影响**含 f0=0 帧的 morph 窗**（B1/B2 素材全浊 ⇒ 逐位不变，实测）。**与派发文本的必要收紧**：文本"两端"版本（前音 + HeadMap 频谱源）**不能消除**复现爆音 ⇒ 增**第三处源头（后音被窗替换帧 next[j] / 实时 `F0At(j)`）**，使"窗尾与本体首帧清/浊一致"（实测坐实）。**D97–D99 在 v23 保留、一字不动**。
 
 **命令 / 产物**：复现见 `artifacts\k3bp2-report.md` §2.4；B1 `--k3b-report`；B4 `artifacts\k3bp2\run-b4-default.ps1`；B2 `artifacts\k3bp2-b2-anchors.txt`；classic 锚 `--render-range … --note 55:200:1500`。产物 `artifacts\k3bp2-*.wav`、`artifacts\k3bp2\*`、`artifacts\k3bp2-report.md`；`artifacts/fl-deploy/` 已整体刷新（sha 见报告 §6）。
+
+---
+
+## V114 · K4a 四参数映射（new 态四旋钮 → 特征域 `FeatureShaper`；**中性恒等 N1 一票否决**）
+
+**依据**：`tasks/K4a-四参数映射.md`（触发：D74 定案的"UI 旋钮需标注仅 classic 生效"的续集）；`docs/06` §4 方向表；K1c §16 影响面清单。基线 = HEAD **`afe94a3`**（K3bp-2 已入库）。三军规：① 中性恒等（一票否决）；② 特征域零触碰（kernels/Dsp/Modulator/Transition）；③ classic 全零 diff。**实现位置 = PFrame 送进合成核之前**（"把配方调好再做菜"，`FeatureShaper.Shape`）。
+
+**阶段一 · 尖峰侧实现 + N1/N2**（`tools/OuLive.SynthSpike`，新增只读仪器 `--k4a-report` / `--k4a-ab` + `--params "k=v,…"`）：
+- `engine/OuLive.Synth/FeatureShaper.cs`（新，单一文件）：四参数逐帧变换，**中性时立即返回、不写任何字节**（`FeatureParams.IsNeutral`）。
+- 尖峰侧接线 = `Harness.RenderKernel/RenderChain` 增可选 `FeatureShaper`（未传 = **零代码路径** ⇒ K0–K3b 锚逐位不变）；报告 `artifacts/k4a-instrument-report.md`（合成源）/ `artifacts/k4a-real-report.md`（真实源）。
+
+**阶段二 · 引擎接线**（`NoteRenderer.FrameAt` + `EngineHost`/`Program.cs`）：
+- `engine/OuLive.Render/NoteRenderer.cs`：new 态帧管线（`FrameAt`）在 **Push 前**调用 Shaper；`_spec.Live`（四参数）**逐帧读** ⇒ 长音内 CC 立即生效（延迟 = 渲染前瞻）。**classic 分支不经过 `FrameAt`** ⇒ 零影响（diff 仅在 K3 new 态成员区）。
+- `engine/OuLive.Engine/EngineHost.cs`：new 态启动**配方日志**（打印当前四值 + "中性⇒恒等"标注 + 三源说明；docs/11 硬纪律 5）。`spec.Live = Live`（**已有**）⇒ 实时 CC/env 逐帧进 Shaper，**缺省值不被重置**。
+- `engine/OuLive.Engine/Program.cs`（**白名单外，必要收紧，见 D103**）：离线 new 态把 `--params` / `OULIVE_PARAMS` 装进 `spec.Live`（classic 仍 `null`）⇒ N3 对得上。**classic 逐字节不变**。
+
+**阶段三 · 回归 + 素材 + docs**：见下 N5/N6 与偏差表。
+
+**构建指纹**（`dotnet build OpenUtauLive.slnx -c Release`，0 错误 0 警告）：
+`OuLive.Synth.dll 11:56:56 38 400 B 0ff7bec8c5e8e69d`｜`OuLive.Render.dll 11:56:57 70 144 B da5409cf1a4328df`｜
+`OuLive.Engine.dll 11:57:48 111 616 B 2c07a9f82b396806`｜`OuLive.SynthSpike.dll 11:53:11 411 136 B 6d1719e65322d96f`。机器 VIGNA / 24 逻辑核 / .NET 10.0.12。
+
+### N1 · 中性恒等（一票否决）—— ✅ 全锚逐位
+
+命令：`dotnet run --project tools\OuLive.SynthSpike -c Release --no-build -- --voicebank testdata\synth-voicebank --lyric a --synth harmonic --k4a-report`（`artifacts/k4a-instrument-report.md`），以及引擎离线 `--render-range … --note 55:0:1500 --format float --no-release --at 0 --gain 1`（数据段 sha）。
+
+| 锚 | 记录值 | 无 Shaper（零代码路径） | 显式中性 Shaper | 判定 |
+|---|---|---|---|---|
+| 单音 harmonic mod off | `b2159cc80073…63fa` | `b2159cc80073…63fa` | `b2159cc80073…63fa` | ✅ 逐位 |
+| 单音 harmonic mod d0.6 | `1de29ce4d253…c628` | 同 | 同 | ✅ 逐位 |
+| 单音 harmonic mod d4 | `17e20a084896…df26` | 同 | 同 | ✅ 逐位 |
+| 单音 pulse whole | `aa95c843916f…7918` | 同 | 同 | ✅ 逐位 |
+| legato 67,62,60 off | `5c62fc07312a…1748` | 同 | 同 | ✅ 逐位 |
+| legato 67,62,60 d4 | `ef95fffb0927…c852` | 同 | 同 | ✅ 逐位 |
+| **引擎离线 new mod off** | `b2159cc8…63fa` | — | **`b2159cc8…63fa`** | ✅ 逐位 |
+| **引擎离线 new mod d4** | `17e20a08…df26` | — | **`17e20a08…df26`** | ✅ 逐位 |
+| **引擎离线 classic** | `ecd3baee…301b`（wav16 data） | — | **`ecd3baee…301b`** | ✅ 逐位 |
+| 引擎离线 new + 显式中性 `OULIVE_PARAMS="tension=0.5,breathiness=0.5,voicing=1.0,gender=0.5"` | `b2159cc8…63fa` | — | **`b2159cc8…63fa`** | ✅ 逐位 |
+
+> **判定：✅ 中性（0.5/0.5/1.0/0.5）= 数学恒等，全锚逐位不变**（`artifacts/k4a-instrument-report.md` §N1、`artifacts/k4a-real-report.md` §N1）。
+
+### N2 · 方向量测（真实音源；单参数 sweep 0 / 0.75 / 1.0 + neutral 对照）—— ✅ 四方向与 `docs/06` §4 一致
+
+命令：`--voicebank "<重音テト単独音>" --lyric-file <あ> --synth harmonic --k4a-report`（真实音源，mod off；报告 `artifacts/k4a-real-report.md`）。
+
+| 参数 | 0.0 | 0.75 | 1.0 | neutral | §4 期望 | 判定 |
+|---|---|---|---|---|---|---|
+| `tension` 谱重心 (Hz) | 1159.0 | 1162.5 | 1163.6 | 1161.3 | ↑更亮 | ✅ |
+| `breathiness` 非周期 ap | 0.0174 | 0.0171 | **1.0000** | 0.0170 | ↑更噪声 | ✅ |
+| `voicing` RMS / ap | **0.01493 / 1.0000** | 0.11356 / 0.0170 | 1.0=neutral 0.13074 / 0.0170 | — | ↓清音化 | ✅ |
+| `gender` 谱重心 (Hz) | 1226.8 | 1125.9 | 1080.8 | 1161.3 | ↑更暗 | ✅ |
+| f0 对照（不改 f0） | — | — | — | — | 偏差 ≈ 0 | ✅ 最大 0.043 Hz |
+
+（合成源同表见 `artifacts/k4a-instrument-report.md`；ZCR/中心频率口径说明见 D105。）
+
+### N3 · 逐帧投影一致性（引擎离线 == 尖峰同参）—— ✅ 逐位
+
+```powershell
+$env:OULIVE_PARAMS='tension=0.95'; $env:OULIVE_MOD_DEPTH='0'
+dotnet run --project engine\OuLive.Engine -c Release --no-build -- --render-range artifacts\k4a-eng-t095.wav `
+  --length 1500 --note 55:0:1500 --format float --no-release --at 0 --gain 1 --sample-rate 44100 `
+  --voicebank testdata\synth-voicebank --lyrics a
+# 尖峰同参（--params 键值式）
+tools\OuLive.SynthSpike\bin\Release\net10.0\OuLive.SynthSpike.exe --voicebank testdata\synth-voicebank `
+  --lyric a --synth harmonic --whole --params "tension=0.95" --out artifacts\k4a-spike-t095.wav
+```
+| 臂 | 文件 sha256 |
+|---|---|
+| 引擎离线 new（`OULIVE_PARAMS="tension=0.95"`） | `d9ccd3ff0ffb1c394b986d009e38833bd33f20d895cf349c17ffa1146e3cddb4` |
+| 尖峰同参（`--params "tension=0.95"`） | `d9ccd3ff0ffb1c394b986d009e38833bd33f20d895cf349c17ffa1146e3cddb4` |
+
+> **判定：✅ 逐位相等**（两 WAV 逐字节同格式 ⇒ 文件 sha 相等即样本逐位；`artifacts/k4a-eng-t095.wav` / `artifacts/k4a-spike-t095.wav`）。引擎离线与实时 new 走同一 `NoteRenderer.FrameAt` 逐帧读同一份 `LiveParams` ⇒ 一致性由构造保证。
+
+### N4 · classic 分支零 diff + classic 四旋钮原样 —— ✅
+
+- `git diff HEAD -- engine/OuLive.Render/NoteRenderer.cs`：**唯一改动全部落在 K3 new 态成员区**（新增字段 + 新增 `ApplyToneShape` + `FrameAt` 末尾改走 `ApplyToneShape`）；`BuildWindow`/`RenderChunkInto` 的 classic 行**逐行未动**。
+- `engine/OuLive.Engine/Program.cs`：classic 下 `spec.Live` 仍为 `null`（除既有 `--live-bend`）⇒ classic 四参数仍走 V58 worldline 路线**原样**；classic 锚 `ecd3baee…301b` 逐字节不变（N1 表）。
+- 引擎 new 态启动打印四参数配方（`[engine] 四参数映射=开（K4a 特征域 Shaper…）`）。
+
+### N5 · 回归四连 + K0–K2/K3b 现有锚集 —— ✅ 全绿
+
+| 检查 | 结果 |
+|---|---|
+| `dotnet build OpenUtauLive.slnx -c Release` | 0 错误 0 警告 |
+| `scripts/verify-abi.ps1` | exit 0，**25 项全部一致** |
+| `scripts/cross-lang-check.ps1` | exit 0，跨语言端到端通过 |
+| engine `--selftest` classic / new-real-time(512) | 双通过、**欠载 0**（`artifacts/k4a-reg-selftest-{classic,new}.txt`） |
+| `--k3b-report`（B1 8/8 + B1b） | exit 0，逐位相等（`artifacts/k4a-reg-k3b.txt`） |
+| `--assert-equal` / `--assert-reset` | `b2159cc8…63fa` / `342fca46…` ✅（`artifacts/k4a-reg-{aeq,areset}.txt`） |
+| N1 锚集（含 pulse `aa95c843…`、legato `5c62fc07…`/`ef95fffb…`） | ✅ 逐位（N1 表） |
+
+**红线**：`git diff HEAD -- shared/ plugin/ docs/10-新合成核设计.md docs/11-新引擎协作流程.md` ⇒ **空**；`HarmonicKernel.cs`/`PulseKernel.cs`/`Dsp.cs`/`Modulator.cs`/`Transition.cs`/`SynthKernel.cs` ⇒ **零 diff**。
+
+### N6 · 所有者听感验收（K4a-ab 素材：四参数各一 vs neutral）
+
+命令：`--voicebank "<重音テト単独音>" --lyric-file <あ> --synth harmonic --k4a-ab`。素材（成对，供 AB）：
+`artifacts/k4a-ab-tension-0.90-{neutral,shaped}.wav`、`k4a-ab-breathiness-0.90-{…}`、`k4a-ab-voicing-0.20-{…}`、`k4a-ab-gender-0.90-{…}`。
+**听感方向正确性由项目所有者终裁**（本记录只给客观方向 N2）。
+
+### 影响面清单专章（K1c §16 清单沿用）
+
+1. **gender 的 sp 频轴重采样（Jensen/相干）**：逐帧把 sp 沿频率轴重采样（`new[b]=old[b/s]·(1/s)`）会改变窗内 `ap/(1−ap) 凸性期望`与**能量加权 ap 归约**（`Σap_b·sp_b/Σsp_b`）——即"均值型量测"的 Jensen 偏差：重采样后**每帧的标量 ap 会随谱形变化**（实测 gender 1.0 时重分析 ap 0.0153→0.0176）。故 gender 的**可复核判据用"谱重心"**（直接反映共振峰移动），ap/电平列只作旁证；**不引入任何整段统计量**（逐帧变换，docs/10 §4.7）。
+2. **`ap/(1−ap)` 非线性与 voicing/breathiness**：两者都改 ap（噪声/谐波比），核内噪声功率 ∝ `ap/(1−ap)×谐波功率` ⇒ 高 ap 区增益非线性放大（恰是"清音化/气声"的物理方向，与 §4 一致；实测 voicing 0.0 ⇒ RMS 0.131→0.015、ap→1.0）。变换**逐帧纯函数**，不读整段统计。
+3. **实时逐帧 vs 离线**：`FrameAt` 每帧读 `LiveParams` ⇒ 长音内 CC 立即生效（延迟 = 渲染前瞻）；离线 `--params`/`OULIVE_PARAMS` 与实时同容器、同一 `FeatureShaper.Shape`（N3 逐位桥为证）。
+4. **classic 完全不可见**：Shaper 只挂在 new 态帧管线（`FrameAt` / new legato `buf`）；classic 走 `BuildWindow`→Worldline，四参数仍走 V58（classic 锚逐位为证）。
+5. **确定性/零分配/无环**：Shapre 输出行池预分配（`EnsureCapacity`），热路径零分配；**不修改上游帧对象**（只替换数组元素）⇒ 调制器/源窗口复用帧与回跳重放语义不被破坏（`--assert-equal/reset` 逐位为证）；`OuLive.Synth` **不依赖** `OuLive.Render`（无环保持，D102）。
+6. **K3b 接续 morph**：中性时 Shaper 直返 ⇒ B1/B1b 逐位不变（实测）；非中性时 morph 窗帧也被整形（Push 前统一位置）。
+
+**B5 ✓（只加）**：偏差表 **v24 → v25（D101–D106）**：
+**D101** 四参数→new 特征域映射（`FeatureShaper`：tension 亮度增益、breathiness ap 加法、voicing 谐波/噪声比缩放、gender sp 频轴重采样；常数 `TensionHighGain=0.5`/`BreathApMax=0.25`/`VoicingNoiseMirror=1.0`/`GenderShiftMax=0.15`/`ApCeiling=0.99`）；**中性=数学恒等**（一票否决）；属**新功能 + 用户可听行为变更（仅 new 态非中性时）**｜
+**D102** 签名**必要收紧**：`Shape(PFrame[], LiveParams)` → `Shape(PFrame[], in FeatureParams)`——`OuLive.Synth` 有意**不依赖** `OuLive.Render`（无环），而 `LiveParams` 在 Render 侧；改由 Synth 本地 `FeatureParams` 承载四标量，接线侧逐帧映射（语义/取值域逐字一致）｜
+**D103** 引擎离线 new 接线落在 `engine/OuLive.Engine/Program.cs`（**白名单未列，必要收紧**）：为满足 N3，新增 `BuildOfflineLiveParams`（`--params` 起步 + `OULIVE_PARAMS` 覆盖），**只用于 new**（classic `spec.Live` 保持 `null` ⇒ classic 逐字节不变）｜
+**D104** voicing 噪声侧口径：文本 "(1−kv·δ)" 在 kv=1（中性）处无法恒等（除非 δ=0 = 取消该项）⇒ 读作"关于中性 1.0 的**对称反转**" 噪声 ×(1+(1−kv)·1)=×(2−kv)；kv=1 ⇒ 恒等；方向（voicing↓ ⇒ 谐波↓、噪声↑）与 §4 一致（实测）｜
+**D105** N2 量测口径：tension 用**谱重心**、breathiness/voicing 用**重分析非周期比例 ap**（都能从 §4 语义直接读出）；**ZCR 对本核不是可靠噪声代理**（核噪声经最小相位滤波塑形到源包络 ⇒ 低频集中，真实源 ZCR 随 breathiness 略降）——**不改变方向映射**（语义方向仍对齐 §4）｜
+**D106** K4a 报告默认落 `artifacts/k4a-instrument-report.md`（避免默认前缀 `k0` 覆盖既有报告，承接 D66）。**D100 在 v24 保留、一字不动**（承接 v18…v24）。
+
+**命令 / 产物**：N1/N2 `--k4a-report`（`artifacts/k4a-{instrument,real}-report.md`、原始日志 `artifacts/k4a-{instrument,real}-log.txt`）；N3 见上（`artifacts/k4a-{eng,spike}-t095.wav`）；N6 `--k4a-ab`（`artifacts/k4a-ab-*.wav`）；回归 `artifacts/k4a-reg-*.txt`、`artifacts/k4a-n3-*.txt`、`artifacts/k4a-classic.txt`。
+
+---
+
+## V115 · 裁K4a-1（终审后 breathiness 补证轮）：**特征层 ap dump 判 (b) 输出分析失效**；N2 改口径（D108）；D107 登记
+
+**依据**：`tasks/K4a-四参数映射.md` §10「裁K4a-1」（终审 R-①/③：N2/breathiness 判未通过）；基线 = 第一轮 K4a（首轮工作树）。**核/Dsp/Modulator/Transition 零触碰；`FeatureShaper` 公式层未改（未命中裁K4a-1 §10 #2 的 (a) 分支）。**
+
+### 步骤 1 · 仪器（只增）：`--k4a-dump-frame-ap <out-csv>`
+
+`tools/OuLive.SynthSpike/{Program.cs,ReportK4a.cs}`（**只增**）：对**同一** `--voicebank --lyric --tone` 输入（`ctx.Window`，与核渲染同源同一份特征），以 breathiness = 0 / 0.25 / 0.5 / 0.75 / 1.0 五档各过一遍 `FeatureShaper.Shape`，在 **Shaper 之后、核 `Push` 之前**逐帧读 `PFrame.Ap` ⇒ CSV（min/mean/max/p95 + 逐帧明细）；同场附 `tension/gender/voicing` 对照行。**判据不依赖输出 pyin/WORLD ap 估计**（R-31/D105 教训）。
+
+> **与 `OULIVE_PARAMS` 路由等价性**：尖峰直接构造 `FeatureParams`（br 档 + 其余中性），与引擎侧 `OULIVE_PARAMS="breathiness=…"` → `LiveParams` → `FeatureParams` 走**同一个 `FeatureShaper.Shape`**；两者逐位等价由 **N3 逐位桥**保证（引擎离线 new == 尖峰同参，同一 `FrameAt` 逐帧读）。此处不新增引擎侧 dump（守"Spike 内只增"边界）。
+
+```powershell
+dotnet run --project tools\OuLive.SynthSpike -c Release --no-build -- --voicebank "<重音テト単独音>" `
+  --lyric-file <あ> --synth harmonic --k4a-dump-frame-ap artifacts\k4a-br-frame-ap.csv
+```
+
+### 五档特征层 ap 表（真实音源；`artifacts/k4a-br-frame-ap.csv`）
+
+| 通道 | 档 | 输入 ap（sustain） | 特征层 ap min/mean/max/p95（全帧） | 特征层 ap 均值（sustain） |
+|---|---|---|---|---|
+| breathiness | 0.00 | 0.00633 | 0.00000 / 0.00000 / 0.00000 / 0.00000 | 0.00000 |
+| breathiness | 0.25 | 0.00633 | 0.00000 / 0.00000 / 0.00000 / 0.00000 | 0.00000 |
+| breathiness | **0.50（中性）** | 0.00633 | 0.00488 / 0.00644 / 0.01595 / 0.00773 | 0.00633 |
+| breathiness | **0.75** | 0.00633 | 0.12988 / 0.13144 / 0.14095 / 0.13273 | **0.13133** |
+| breathiness | **1.00** | 0.00633 | 0.25488 / 0.25644 / 0.26595 / 0.25773 | **0.25633** |
+| tension | 0.00 / 1.00 | — | 0.00488 / 0.00644 / 0.01595 / 0.00773（**与中性逐位相同**） | 0.00633 |
+| gender | 0.00 / 1.00 | — | 0.00488 / 0.00644 / 0.01595 / 0.00773（**与中性逐位相同**） | 0.00633 |
+| voicing | 0.00 | — | 0.99000 / 0.99000 / 0.99000 / 0.99000（硬顶） | 0.99000 |
+| voicing | 1.00（中性） | — | 0.00488 / 0.00644 / 0.01595 / 0.00773 | 0.00633 |
+
+（合成音源同表 `artifacts/k4a-br-frame-ap-synth.csv`：br 五档 sustain 均值 `0 → 0 → 0.00352 → 0.12852 → 0.25352`。）
+
+### 判定：**(b) 输出分析估计失效**（特征层 ap 正确；shaper 公式无 bug）
+
+- **公式核验（逐项精确）**：中性 voicing（kv=1、noiseScale=1）时 Shaper 的 ap 分支化简为
+  `ap_out = clamp(ap_in + 0.25·2·(br−0.5), 0, 0.99)`。以 sustain 输入 ap=0.00633 代入：
+  - br=0.75 ⇒ 0.00633 + 0.125 = **0.13133**（实测 0.13133 ✓，全帧 min/mean/max/p95 亦逐项 = 输入各统计量 + 0.125）
+  - br=1.00 ⇒ 0.00633 + 0.250 = **0.25633**（实测 0.25633 ✓，max 0.26595 = 输入 max 0.01595 + 0.25 ✓）
+  - br=0.25 / 0.00 ⇒ 输入 − 0.125 / −0.25 < 0 ⇒ **clamp 到 0**（实测 0 ✓）
+  - （任务书写的 0.75→0.142 / 1.0→0.267 取的是输入 ap≈0.017 的近值；本音源输入 ap≈0.0063，**逐项差 = 输入 ap 差**，公式本身逐位相符。）
+- **阴性对照**：`tension/gender` 只改 sp ⇒ 特征层 ap **逐位不动**；`voicing` 本义即改谐波/噪声比 ⇒ ap→0.99（设计如此）。⇒ 证明"特征层 ap 只被 ap 通道改变"，br 档的变化是真实响应而非估计器噪声。
+- ⇒ **命中裁K4a-1 §10 #2 的 (b)**：shaper 正确；第一轮 N2 的 breathiness「✅」错在**量测口径**——输出 pyin/WORLD ap 估计在**弱非周期混合能量**下读不出：
+  - br=0.75：输出分析 ap 仍 0.0171（特征层已 0.1314）；
+  - br=1.00：输出分析 ap=1.0000、f0=0（特征层只到 0.2564）。
+
+### br=1.0 端点的 pyin 灵敏度脚注（D108）
+
+- 特征层 ap 在 br=1.0 **只到 ~0.256**（max 0.266；= clamp(输入 ap + 0.25)），**不是 1.0**、**不是整音谐波清零**；输出分析仍判 `f0=0 / ap=1.0` 是 **pyin/WORLD 对"重噪声 + 谐波可闻层变薄"的灵敏度**（端点方向与 voicing=0 相当，但实现幅度远小于 voicing=0 的 ap→0.99）。
+- **允许该端点行为存在**（不改公式、不改判据）：**工程 ap 上界 0.256 « 1.0，不构成官方 w ≤ 0.25 违约**——w=0.25 是"**加法系数上界**"，不是"目标 ap=0.25"。
+
+### 步骤 2 · N2 改口径（`--k4a-report`，只增列）
+
+`ReportK4a.Run` 的 N2 表新增「特征层 ap 均值」列，**breathiness 行判据改用特征层 ap**（单调），输出分析 ap 降为旁证；重跑两份报告：
+- 真实音源（`--art-prefix k4a-real`）→ `artifacts/k4a-real-report.md`：breathiness 特征层 ap `0.0000→0.0064→0.1314→0.2564`（0/0.25/0.5/0.75/1.0）**单调** ⇒ ✅ 一致（特征层口径）。
+- 合成音源 → `artifacts/k4a-instrument-report.md`：`0.0000→0.0000→0.0035→0.1285→0.2535`。
+- 终审 R-①/③ 的 🔴 ⇒ **✅（特征层口径，D108）**；tension 行保留 ✅（效应量小，听感可闻性交 N6）。
+
+### 步骤 3 · N1 九锚重跑（任何源码改动后必跑）—— ✅ 全绿
+
+| # | 锚 | 记录值 | 重跑值 | 判定 |
+|---|---|---|---|---|
+| 1 | 单音 harmonic mod off | `b2159cc80073…63fa` | `b2159cc80073…63fa` | ✅ 逐位 |
+| 2 | 单音 harmonic mod d0.6 | `1de29ce4d253…c628` | `1de29ce4d253…c628` | ✅ 逐位 |
+| 3 | 单音 harmonic mod d4 | `17e20a084896…df26` | `17e20a084896…df26` | ✅ 逐位 |
+| 4 | 单音 pulse whole | `aa95c843916f…7918` | `aa95c843916f…7918` | ✅ 逐位 |
+| 5 | legato 67,62,60 off | `5c62fc07312a…1748` | `5c62fc07312a…1748` | ✅ 逐位 |
+| 6 | legato 67,62,60 d4 | `ef95fffb0927…c852` | `ef95fffb0927…c852` | ✅ 逐位 |
+| 7 | 引擎离线 new mod off（float data） | `b2159cc8…63fa` | `b2159cc8…63fa` | ✅ 逐位 |
+| 8 | 引擎离线 new mod d4（float data） | `17e20a08…df26` | `17e20a08…df26` | ✅ 逐位 |
+| 9 | 引擎离线 classic（wav16 data） | `ecd3baee…301b` | `ecd3baee…301b` | ✅ 逐位 |
+| — | 引擎离线 new + 显式中性 `OULIVE_PARAMS` | `b2159cc8…63fa` | `b2159cc8…63fa` | ✅ 逐位 |
+
+> 9 组锚（6 尖峰 + 3 引擎）+ 1 显式中性核对行**全绿**。本轮源码改动仅 `tools/OuLive.SynthSpike/{Program.cs,ReportK4a.cs}`（只增）；`FeatureShaper.cs` / 两核 / `Dsp` / `Modulator` / `Transition` **零 diff** ⇒ 锚集逐位为构造必然，仍**实测复核**。
+
+### 步骤 4 · 回归四连 + 既有锚集 —— ✅ 全绿
+
+| 检查 | 结果 |
+|---|---|
+| `dotnet build OpenUtauLive.slnx -c Release` | 0 错误 0 警告 |
+| `scripts/verify-abi.ps1` | exit 0，**25 项全部一致**（`artifacts/k4a-reg-abi.txt`） |
+| `scripts/cross-lang-check.ps1` | exit 0，跨语言端到端通过（`artifacts/k4a-reg-crosslang.txt`） |
+| engine `--selftest` classic / new-real-time(512) | 双「自检通过」、**欠载 0**（`artifacts/k4a-reg-selftest-{classic,new}.txt`） |
+| `--k3b-report`（B1 8/8 + B1b） | exit 0，逐位相等（`artifacts/k4a-reg-k3b.txt`） |
+| `--assert-equal` / `--assert-reset` | `b2159cc8…63fa` / `342fca46…` ✅（`artifacts/k4a-reg-{aeq,areset}.txt`） |
+| N1 锚集（含 pulse/legato/classic） | ✅ 逐位（步骤 3 表） |
+
+**红线**：`git diff HEAD -- shared/ plugin/ docs/10-新合成核设计.md docs/11-新引擎协作流程.md` ⇒ **空**；`HarmonicKernel.cs`/`PulseKernel.cs`/`Dsp.cs`/`Modulator.cs`/`Transition.cs`/`SynthKernel.cs`/`FeatureShaper.cs` ⇒ **零 diff**（本轮未改公式层）。
+
+### 构建指纹（`dotnet build OpenUtauLive.slnx -c Release`，0 错误 0 警告）
+
+| 程序集 | 时间 | 大小 | sha256（前 16） | vs 首轮 |
+|---|---|---|---|---|
+| `OuLive.Synth.dll` | 2026-10-16 11:56:56 | 38 400 B | `0ff7bec8c5e8e69d` | 不变 |
+| `OuLive.Render.dll` | 2026-10-16 11:56:57 | 70 144 B | `da5409cf1a4328df` | 不变 |
+| `OuLive.Engine.dll` | 2026-10-16 11:57:48 | 111 616 B | `2c07a9f82b396806` | 不变 |
+| `OuLive.SynthSpike.dll` | 2026-10-16 12:07:24 | 418 816 B | `7d29c91c9235bf6e` | **变（+dump 仪器）** |
+
+机器 VIGNA / 24 逻辑核 / .NET 10.0.12。
+
+### B5 ✓（只加）：偏差表 v25 → **v26**（D107–D108）
+
+**D107** **终审 R② 裁定（`Live` 优先于显式 NoteSpec 值）**：`NoteRenderer.BuildWindow` 的 `gender[k]=CurveAt(_spec.GenderCurve, outFrame, _spec.Live?.Gender ?? _spec.Gender)`（tension/breathiness/voicing 同构）在 `_spec.Live` 非空时**覆盖**显式 `NoteSpec` 值。**裁定：new 态显式曲线语义优先级 = `Live` 优先（文档化，行为零改动）**——`Live` 非空唯一来源是实时 CC / `--live-bend` / K4a 的 new 离线容器；classic 的 `spec.Live` 仍为 `null`（除既有 `--live-bend`）⇒ classic 四参数走 V58 worldline 原样、逐字节不变（N1/N4）。防后续引用二义。｜
+**D108** **breathiness 补证路径登记（裁K4a-1 §10 #2）**：N2/breathiness 判据由"输出重分析 ap"改为"**特征层 ap**"（`FeatureShaper` 写进 `PFrame.Ap` 的值；仪器 `--k4a-dump-frame-ap`）。**证据**：特征层 ap 五档单调（0→0.0064→0.1314→0.2564，逐项 = clamp(输入 ap + 0.25·2·(br−0.5))），而输出 pyin/WORLD ap 在弱非周期混合能量下失效（br=0.75 读不出、br=1.0 判全清音）⇒ 判 **(b) 输出分析估计失效**，shaper 公式**无 bug**（未改）。**br=1.0 端点脚注**：工程 ap 上界 0.256 « 1.0，输出 `f0=0/ap=1.0` 属 **pyin 灵敏度**、**非** w ≤ 0.25 违约（w 是加法系数上界，非目标 ap）。**D105 在 v25 保留、一字不动**（承接 v18…v25）。
+
+**命令 / 产物**：特征层 dump `--k4a-dump-frame-ap`（真实 `artifacts/k4a-br-frame-ap.csv` / 合成 `artifacts/k4a-br-frame-ap-synth.csv`、日志 `k4a-br-frame-ap*-log.txt`）；N1/N2 `--k4a-report`（`k4a-{instrument,real}-report.md`）；N1 引擎锚 `artifacts/k4a-{eng-off,eng-d4,classic,eng-explicit-neutral}.wav`（float/wav16 data sha）；回归 `artifacts/k4a-reg-*.txt`。**`artifacts/k4a-report.md` 主报告同步 v26（§9）。**

@@ -189,9 +189,11 @@ internal static class Harness {
     }
 
     /// <summary>核渲染：整段 / 分块两条路径（同一个状态机语义 ⇒ 应逐位一致）。
-    /// <paramref name="mod"/> = null 时**与 K0 逐位一致**（调制器零调用）。</summary>
+    /// <paramref name="mod"/> = null 时**与 K0 逐位一致**（调制器零调用）。
+    /// <paramref name="shaper"/> = null 时**与 K0–K3b 逐位一致**（四参数零调用，K4a）。</summary>
     public static RenderStats RenderKernel(SynthKernel kernel, SourceWindow w, int rate, bool whole, int chunkFrames,
-                                           SustainModulator? mod = null) {
+                                           SustainModulator? mod = null, FeatureShaper? shaper = null,
+                                           FeatureParams shaperParams = default) {
         int n = w.Frames, hop = w.Hop;
         var result = new float[(long)n * hop];
         int blockFrames = whole ? n : Math.Max(1, chunkFrames);
@@ -205,6 +207,7 @@ internal static class Harness {
 
         if (whole) {
             FillFrames(w, 0, buffer, mod);
+            if (shaper != null) shaper.Shape(buffer, shaperParams);
             kernel.Push(buffer);
             int total = 0;
             while (total < result.Length) {
@@ -219,6 +222,7 @@ internal static class Harness {
             for (int start = 0; start < n; start += blockFrames) {
                 // 末块不足时用"末帧副本"补齐（frameIndex 钳到末帧 —— 它只影响 n*hop 之后的样本，不改已输出区间）
                 FillFramesClamped(w, start, buffer, mod);
+                if (shaper != null) shaper.Shape(buffer, shaperParams);
                 kernel.Push(buffer);
                 int off = start * hop;
                 int need = Math.Min(blockFrames * hop, result.Length - off);
@@ -270,7 +274,8 @@ internal static class Harness {
     /// <paramref name="mod"/> = null ⇒ 完全不走调制（K2 主配置用它隔离 morph）。
     /// </summary>
     public static RenderStats RenderChain(SynthKernel kernel, PFrame[] frames, int hop, int rate, bool whole,
-                                          int chunkFrames, SustainModulator? mod = null) {
+                                          int chunkFrames, SustainModulator? mod = null,
+                                          FeatureShaper? shaper = null, FeatureParams shaperParams = default) {
         int n = frames.Length;
         var result = new float[(long)n * hop];
         int blockFrames = whole ? n : Math.Max(1, chunkFrames);
@@ -284,6 +289,8 @@ internal static class Harness {
                 var fr = frames[f];
                 buffer[i] = mod != null ? mod.Modulate(fr, f, f * frameSec) : fr;
             }
+            // K4a：四参数 Shaper（Push 前）。**不改上游帧对象**（Shape 只替换数组元素）⇒ 重复渲染安全。
+            if (shaper != null) shaper.Shape(buffer, shaperParams);
         }
 
         long alloc0 = GC.GetAllocatedBytesForCurrentThread();
@@ -413,7 +420,8 @@ internal static class Harness {
                             whole ? w.Frames + 4 : Math.Max(4, chunkFrames + 4), w.SpScale, gain,
                             ctx.Opt.AmpConvention == "sqrt");
         try {
-            return RenderKernel(kernel, w, rate, whole, chunkFrames, mod);
+            var shaper = ctx.Opt.ParamsSet ? new FeatureShaper() : null;
+            return RenderKernel(kernel, w, rate, whole, chunkFrames, mod, shaper, ctx.Opt.FeatureParams);
         } finally {
             kernel.Dispose();
         }

@@ -380,6 +380,15 @@ public sealed class EngineHost : IDisposable {
         } else if (_synthKernel.Enabled) {
             Console.Error.WriteLine("[engine] 实时连音=关（OULIVE_LEGATO=0）⇒ 与 K3/K4 的 new 态逐位相同");
         }
+        // **K4a 配方日志**（docs/11 硬纪律 5：开着的通路每会话必须打印醒目证据）
+        // 四参数在 new 态由特征域 Shaper 逐帧作用于 PFrame（Push 前）；缺省中性 ⇒ 数学恒等（N1）。
+        if (_synthKernel.Enabled) {
+            bool neutral = Live.Tension == 0.5 && Live.Breathiness == 0.5 && Live.Voicing == 1.0 && Live.Gender == 0.5;
+            Console.Error.WriteLine($"[engine] 四参数映射=开（K4a 特征域 Shaper：tension/breathiness/voicing/gender → PFrame，Push 前逐帧读）" +
+                                    $"｜当前 tension={Live.Tension:F3} breathiness={Live.Breathiness:F3} voicing={Live.Voicing:F3} gender={Live.Gender:F3}" +
+                                    $"｜{(neutral ? "**中性（0.5/0.5/1.0/0.5）⇒ 数学恒等，缺省声音与 K4 已交付逐位相同**" : "非中性 ⇒ 生效")}" +
+                                    $"｜三源=界面旋钮 / CC(1·11·2·4) / OULIVE_PARAMS（缺省不重置）");
+        }
         _token = Guid.NewGuid().ToString("N");
         _listener = new TcpListener(IPAddress.Loopback, 0);
         _listener.Start();

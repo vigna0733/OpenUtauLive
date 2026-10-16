@@ -758,6 +758,11 @@ public sealed class NoteRenderer {
     float[] _nfSpF = [];
     readonly PFrame _nfFrame = new();
 
+    // ---- K4a：特征域四参数 Shaper（new 态专用；classic 分支不经过 <see cref="FrameAt"/> ⇒ 零影响）。
+    // **惰性分配**：classic 路径永不触碰 ⇒ 不增任何每音分配；new 态也只在首个非中性参数出现时分配一次。
+    FeatureShaper? _toneShaper;
+    PFrame[]? _shapeOne;
+
     // ---- K3b：接续 morph（实时连音的唯一落地点；classic 分支不可见）
     Transition? _contTrans;
     Transition.MorphPlan? _contPlan;
@@ -942,9 +947,26 @@ public sealed class NoteRenderer {
             _nfFrame.Sp = new ReadOnlyMemory<float>(_nfSpF);
         }
         if (_mod != null) {
-            return _mod.Modulate(_nfFrame, frameIndex, frameIndex * (_cfg.HopSize / (double)_cfg.SampleRate));
+            return ApplyToneShape(_mod.Modulate(_nfFrame, frameIndex, frameIndex * (_cfg.HopSize / (double)_cfg.SampleRate)));
         }
-        return _nfFrame;
+        return ApplyToneShape(_nfFrame);
+    }
+
+    /// <summary>
+    /// **K4a：四参数特征域 Shaper（Push 前）** —— 只看 <c>_spec.Live</c> 的四个标量（逐帧读 ⇒ 长音内 CC 立即生效）。
+    /// 中性时**不走 Shape**（<see cref="FeatureParams.IsNeutral"/>）⇒ 默认路径逐位不变（N1）。
+    /// 只由 new 态（<see cref="FrameAt"/>）调用；classic 路径（<c>BuildWindow</c>→Worldline）不经过这里。
+    /// </summary>
+    PFrame ApplyToneShape(PFrame frame) {
+        var live = _spec.Live;
+        if (live == null) return frame;
+        var p = new FeatureParams(live.Tension, live.Breathiness, live.Voicing, live.Gender);
+        if (p.IsNeutral) return frame;
+        var shaper = _toneShaper ??= new FeatureShaper();
+        var one = _shapeOne ??= new PFrame[1];
+        one[0] = frame;
+        shaper.Shape(one, p);
+        return one[0];
     }
 
     /// <summary>
