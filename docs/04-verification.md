@@ -4211,3 +4211,53 @@ dotnet run --project tools\OuLive.SynthSpike -c Release --no-build -- --voiceban
 > D117/D118 等历史条目一字不动（承接 v18…v31）。
 
 **命令 / 产物**：模板 `templates/lyrics-template.txt`；校验器 `scripts/check-lyrics.ps1`；迁移器 `scripts/new-lyrics.ps1`；三方对照 `artifacts/k5b4-parity3.txt`（+ 逐例 `artifacts/k5b4-check-<tag>.txt`，运行脚本 `artifacts/k5b4-check.ps1`）；退出码实测见步骤 3；回归 `artifacts/k5b4-reg-*.txt` + 运行脚本 `artifacts/k5b4-reg.ps1`；实时抖动复核 `artifacts/k5b4-st.ps1`；classic 证据 `artifacts/k5b1-b4-*.err`（对 `k5b1-b3-*.err`）；主报告 `artifacts/k5b4-report.md`（含 **偏差表 v32**）。
+
+---
+
+## V122 · K5 B4b：selftest 启动欠载**定性实验矩阵** + classic 锚**原始证据**补齐 —— **B4 修正轮**
+
+**依据**：K5-B4 收官终审（只读）**打回**（`%TEMP%\opencode\k5b4-review.md` ③）：B4 报告 §5 与 commit message 称"`--selftest`(new) 首跑 1 欠载、**6 连跑 0 欠载**"**不实**（raw `artifacts/k5b4-selftest-new-r1…r6.txt` 实为 **5 败 / 1 过**，失败恒在首音首块）；并要求补齐 classic 锚 `ecd3baee…` 的**原始来源**、更新 §8 git status。
+
+**本轮 = 修正轮（零源码改动）**：`engine/ plugin/ shared/ tools/ kernels/` 零 diff、`scripts/ templates/` 零 diff、`docs/07` 零 diff、`tasks/` 正文不动；**git 历史不重写**（`3f0c2ad` 原样保留，更正由新 commit 承载）。**未改任何源码**（引擎 B3→B4 `git diff --stat ce8186b 3f0c2ad -- engine` = 空，已证）。
+
+### 步骤 1 · 欠载判定机制（仪器化，文件:行）
+
+`--selftest <wav> --realtime --block 512` 的实时消费路径：`Program.cs:683` `Play(paced: options.Realtime)`；`Program.cs:774-789` 预热后推首个 `note_on`（tone=69、`SampleTime=0`）；`Program.cs:796-844` 按墙钟节拍消费；**欠载判据 `Program.cs:826-835`**（`shm.ReadAudio` 返回 0 ⇒ `Underruns++`）；**通过判据 `Program.cs:700-702`**（`Peak>0.01 && Underruns==0`）。生产侧：提交前瞻 `EngineHost.cs:275-276`（@48k/512 = **896 帧 = 18.67 ms**）；新 voice 落点夹到提交前沿 `EngineHost.cs:1902`、`LastSample=StartSample`（`:1924`）；**`FinalFrontier()` 取各 voice 最小 `LastSample`**（`:1117-1133`）⇒ 新 voice 渲染首块前**钉住提交前沿**；**V85 起跑助推**在 `_voices.Add` 前**同步渲染首块**（`:1939-1952`）；提交线程独立推进（`:1086-1107` / `CommitAvailable` `:1168-1186`）；长 pass 日志 `:1066-1068`。
+
+**欠载签名** `[consumer t≈21-30ms] 欠载 pos=1024 ring=1408 commit=1408 final=2848 voices=0`：`pos=1024` = 首音 `StartSample=1408` 之后的**第一块**；`final=2848=1408+3×480` = V85 首块助推**已渲染完**，但 `commit=1408` = 提交线程**尚未发布**；消费者在 21.3 ms 处需 `writeHead ≥ 1536` 而只到 1408 ⇒ 欠载。**本质 = "首音首块渲染 pass（实测 16–30 ms）与提交前瞻（18.67 ms）/宿主块节拍（21.3 ms 处要第 1536 帧）之间的边缘竞态"**。
+
+### 步骤 2 · 实验矩阵（raw 全落 `artifacts/k5b4b-*`；脚本 `artifacts/k5b4b-run.ps1`；汇总 `artifacts/k5b4b-matrix.txt`）
+
+| 组 | 跑数 | 结果 | 失败位置 | raw |
+|---|---|---|---|---|
+| new 态 10 连跑 | 10 | **2 败 / 8 过** | `pos=1024 ring=1408`（r1/r2） | `artifacts/k5b4b-selftest-new-r1…r10.txt` |
+| classic 态 3 连跑 | 3 | **0 败** | — | `artifacts/k5b4b-selftest-classic-r1…r3.txt` |
+
+> classic 对照**刻意也用 `--realtime --block 512`**（与 new 组同参、可比）；B4 `reg.ps1` 的 classic 自检为**非实时**（欠载恒 0、对启动竞态无信息），不作对照。
+| B4 原 6 跑复核 | 6 | **5 败 / 1 过** | `pos=1024 ring=1408`（r1/r2/r4/r5/r6） | `artifacts/k5b4-selftest-new-r1…r6.txt` |
+
+- 机器上下文 `artifacts/k5b4b-machine-context.txt`：VIGNA、24 逻辑核、电池 **接 AC / 95%**、网卡 up（采样率无关）、后台高负载进程并存（LeagueClient / League of Legends / wegame / TIM 等）。自检固定 48000 Hz。
+- 注：`长pass` 为限流采样（`EngineHost.cs:1066-1068`），**非**触发欠载那次 pass 的精确耗时（new-r3 的 23.1 ms 通过、new-r1 的 19.9 ms 失败）。
+
+### 步骤 3 · 归因与定性结论（三选一）
+
+- **引擎 B3→B4 逐位零 diff**（已有证据）⇒ 欠载**非 B4 引入**。
+- **B3 raw 真实存在**：`artifacts/k5b3-reg-selftest-new.txt`（**单次**）`长 pass 17.4 ms` / `欠载 0` / 通过 ⇒ B3 当时一次通过，但**仅 1 次**，不足以断言"B3 稳定 0"；两时点环境差（同类日、同机、后台负载）与"负载/裕度"一致。
+- **结论 = (a) 环境依赖抖动**：同一二进制下**既有 0 欠载轮也有失败轮**（10 跑 2 败 8 过 + B4 6 跑 5 败 1 过 + classic 3 跑 0 败）⇒ **排除 (b) 确定性启动欠载**（非 10/10 全败），故**不停**、不触发"需要源码修复"。**病灶位置恒定**（首音首块）仅因单音自检只有这一块跨在启动渲染窗口上，**非独立确定性证据**；机制上含确定性因果（首块渲染 vs 提交前瞻的竞态），如按"确定性病灶 + 抖动发生"可称"混合"，本表按任务操作性判据判 **(a)**。
+- 建议（留发布方，本轮不实施）：自检在 paced 段前先演**非测量预热音**（同 `MiniHost.cs:174-210` 手法），或提高 `OULIVE_LOOKAHEAD_MS`。
+
+### 步骤 4 · classic 锚原始证据（补齐，复得 `ecd3baee…301b`）
+
+`artifacts/k5b4b-classic-anchor.txt`（含命令行 + sha256 + 产物路径）：`OULIVE_SYNTHK=classic engine --render-range artifacts\k5b4b-classic.wav --length 3000 --note 55:200:1500 --sample-rate 44100 --voicebank testdata\synth-voicebank --lyrics a` ⇒ wav16 `data` chunk（off=36 len=264600）sha256 = **`ecd3baeed3a0cc4dfa92a586650cc5ed8e9f8e4458b22133bb6e64fc59f5301b`**（**MATCH = True**，== 报告记录值）；**classic 锚未漂移**。
+
+### 步骤 5 · B4 报告据实更正（`artifacts/k5b4-report.md`，追加式，标 **[B4b 修正]**）
+
+§0 结论第 3 条（`selftest 双态 0` 限定为单次 reg 值）、§5 锚表 `--selftest` 行、**§5 实时噪声注（原文"6 连跑 0 欠载"改判 5/6 失败 + 10 连跑新数据 + 定性 (a)）**、§8 标题（B4 已入库 `3f0c2ad`）、§9.5（同步更正）；原文一律保留、不删。主报告落 `artifacts/k5b4b-report.md`。
+
+### B5 ✓（只加）：偏差表 v32 → **v33**（D121–D122）
+
+**D121** **B4 selftest 登记不实的更正与定性结论**：B4 报告与 commit message 称"`--selftest`(new) 6 连跑 0 欠载"**不实**——raw `artifacts/k5b4-selftest-new-r1…r6.txt` 实为 **5 败 / 1 过**（恒 `pos=1024`）；B4b **10 跑 = 2 败 8 过**、classic 3 跑 0 败、引擎 **B3→B4 逐位零 diff** ⇒ 定性 **(a) 环境依赖抖动**（病灶位置由单音自检结构固定，非确定性）。证据 raw：`artifacts/k5b4-selftest-new-r1…r6.txt`、`artifacts/k5b4b-selftest-{new,classic}-r*.txt`、`artifacts/k5b4b-matrix.txt`。classic 锚 `ecd3baee…301b` 已补原始证据 `artifacts/k5b4b-classic-anchor.txt`（MATCH=True，未漂移）。
+**D122** **验收 raw 强制留存规约**：凡"**通过 / 欠载 0 / 逐位相等**"等验收声明，**必须可指到具体 raw 文件路径**（命令 stdout/stderr 落盘的原始产物）；引用**未落盘**的脚本输出（如 B4 的 `k5b4-st.ps1` stdout）**不得**作为通过证据。
+> D119/D120 等历史条目一字不动（承接 v18…v32）。
+
+**命令 / 产物**：修正报告 `artifacts/k5b4b-report.md`；实验脚本 `artifacts/k5b4b-run.ps1`；矩阵 `artifacts/k5b4b-matrix.txt`；机器上下文 `artifacts/k5b4b-machine-context.txt`；new 10 run + classic 3 run raw `artifacts/k5b4b-selftest-{new,classic}-r*.txt`；classic 锚 `artifacts/k5b4b-classic-anchor.txt` + `artifacts/k5b4b-classic.wav`；B4 报告更正件 `artifacts/k5b4-report.md`（含 **偏差表 v33**）。
