@@ -3732,3 +3732,97 @@ dotnet run --project tools\OuLive.SynthSpike -c Release --no-build -- --voiceban
 **D109** **tension 增益重校准**：**原因 = 所有者 N6 听感终裁 `tension` 不可闻**（与仪器一致：原 `tension=1.0` 仅 0.4% 谱重心位移）。**变更 = 全幅 1.5× → 3.0×**（`TensionHighGain 0.5 → 2.0`）。**锚位不变**：`tension=0.5` 恒等、曲线形状/中性点 1× 不动，只缩放 full-scale ⇒ 两端 |±| 对称拉伸。**登记现状**：原实现为**双侧对称**（非单侧）。**实测**：真实源重心位移 **0.396% → 1.602%**（≈4×，与增益线性），**仍未达 8% 目标 ⇒ 停下报告**（待发布方裁决「曲线形状不对」vs「语义非谱域」）。**D108 等历史条目一字不动**（承接 v18…v26）。
 
 **命令 / 产物**：N1/N2 `--k4a-report`（`k4a-{instrument,real}-report.md`、`k4a-{instrument,real}-log.txt`）；N1 引擎锚 `artifacts/k4a-{eng-off,eng-d4,classic,eng-explicit-neutral}.wav`；fresh AB `--k4a-ab-tension3x`（`k4a-ab-tension3x-*.wav`）；回归 `artifacts/k4a-reg-*.txt`；**`artifacts/k4a-report.md` 主报告同步 v27（§15）**；`artifacts/fl-deploy/` 整体刷新。
+
+---
+
+## V117 · K5 B1：F1 表文件格式（`#!oulive-table 1`）+ 引擎载入接线 + **旧输入不变锚**（G5 修正口径）
+
+**依据**：`tasks/K5-歌词与音素接口.md` §12 发布方裁K5-设计轮（**R1–R12 ×12**）；设计轮 `artifacts/k5-design-proposal.md` §3-F1 / §5.1-B1。本轮 = **B1 批（§5.1 表第一行）= F1 表格式实现 + 引擎载入 + 旧输入不变锚**（含 G1 的格式半 + G5）。基线 = HEAD **`374885a`**（K 系列全关）。**B1 只动引擎侧**：`plugin/`、`shared/`、`engine/OuLive.Synth/`、kernels、`docs/10/11/12` **全零 diff**（白名单见报告 §9）。
+
+**G5 口径（R1，**本轮改写**）**：字面"classic 分支零 diff"在 K5 **不适用**（歌词逻辑在 `EngineHost`，classic/new 共用）⇒ 改为 **"旧输入下取词与日志逐字节不变（含顺位 / keyswitch / CC 选择三支），新行为一律 opt-in"**。⇒ K5 无须重写 `EngineHost` 两态。
+
+### 步骤 1 · 实现（本轮唯一源码改动面 = 引擎歌词表加载）
+
+- **新文件** `engine/OuLive.Engine/TableLoader.cs`（F1 解析器，独立类）：`TryReadHeader`（**第一条非空、非注释行** = `#!oulive-table N`；允许表头前有空行/前导 `#` 注释；第一个实体行不是表头 ⇒ 判 legacy）× `ParseModern`（`[meta]/[bind]/[table]` 三段；整行 `#` 注释；`[meta]/[bind]` 行内 `#` 注释剥除（`#` 在行首或空白之后）；`[table]` 首列 = 歌词、`|` 分列（无 `|` 时接受 TAB）、其余列 = metadata **仅存储**）+ `TableFormatException(line, message)`（**1 基行号**）+ BOM 防御剥除（V100 教训）。
+- **接线** `engine/OuLive.Engine/Program.cs`（RunServer 歌词加载点，原 `:527-567`）：文件**出现新表头 ⇒ `TableLoader`；否则原 legacy 裸列表解析一字未改**（legacy/env 分支虽被 `if (!tableFileHandled)` 包裹，**运行时输出逐字节不变**，由 (a)(b) 双构建实测坐实）。新格式日志：头版本 / 段名 / 表条目数 / 首末项。
+  - `[meta]`：**仅记录性打印**（含 `voicebank`；**不接运行时源**，R11/R-30）。
+  - `[bind]`：**解析存储**进新 `TableConfig.Bind`（`TableFile.Config`；**本批行为零生效**，B2 才接线，R2）；键值原样保留。
+  - `[table]`：**不做 alias→oto 显式映射**（R7；第二列起仅作 metadata 存储）；`[meta]｜xx` 之类不会混入条目（段判定严格 `^\[name\]$`，不匹配即**报错带行号**）。
+  - **格式错误 ⇒ 明确报错行号 + 澄清兼容分支选择**：打印 `表文件格式错误（<路径> 第 N 行）：<原因>`，并声明"表头存在 ⇒ **不降级为 legacy**（否则会把表头/段名当歌词音素）；本文件不加载表（保留默认「a」）"。
+
+### 步骤 2 · F1 格式样例（8 行实物）与解析诊断实测
+
+文件 `artifacts/k5b1-table.txt`（`#!oulive-table 1` + `[meta]` + `[bind]` + `[table]`；UTF-8，8 条 `[table]`）⇒ 引擎日志（`artifacts/k5b1-after-c-file-modern.err`）：
+
+```
+[engine] 表文件识别为**新格式** `#!oulive-table 1`：来源=文件 …\k5b1-table.txt；段=[meta/bind/table]；表条目 8 项（首项「く」、末项「a ず」） ✓
+[engine] 表 [meta]：name=单独音常用音素；voicebank=重音テト単独音；index-base=1（**仅记录**，不影响运行时音源 —— R11/R-30）
+[engine] 表 [bind]：已解析存储 4 项（**本批行为零生效**，B2 才接线 —— R2）：cc=71；cc-mode=direct；note=48-95；note-mode=index
+```
+
+**格式错误 → 行号 + 分支澄清**（`artifacts/k5b1-bad-*.err`，五例全部**行号正确**）：
+
+| 样例 | 触发 | 报错（节选） |
+|---|---|---|
+| `f` | 未知段落 `[tablex]`（第 4 行） | `未知段落 [tablex]（本引擎认识：[meta] / [bind] / [table]）` |
+| `g` | `[bind]` 缺 `=`（第 3 行） | `[bind] 段应为 \`键 = 值\`：\`cc 71\`` |
+| `h` | 表头版本 2（第 1 行） | `表头版本不支持：#!oulive-table 2（本引擎只认 #!oulive-table 1）` |
+| `i` | 表首列为空（第 4 行） | `表条目的歌词列（第一列）为空：\| 只有备注` |
+| `j` | `[meta]｜xx`（第 4 行） | `段落名格式非法：[meta]｜xx（应为 [meta] / [bind] / [table]）` |
+
+> 每例均附第二行：`⇒ 表头 #!oulive-table 存在 ⇒ 不降级为 legacy（否则会把表头/段名当成歌词音素）；本文件不加载表（保留默认「a」）。请修正该行，或删掉表头改回 legacy 一行一式。`
+
+### 步骤 3 · G5 旧输入不变锚（**双构建逐字节**）＋新格式次序（opt-in）
+
+方法：HEAD 构建快照 `artifacts/k5b1-before/`（`OuLive.Engine.dll 8920ab0dfc3380fb`）与本轮构建（`7e967be4dc44400d`）各跑同一命令（真引擎服务，捕获 stderr 歌词行；`artifacts/k5b1-capture.ps1`）。
+
+| 组 | 输入 | HEAD（before） | 本轮（after） | 判定 |
+|---|---|---|---|---|
+| **(a)** env legacy | `OULIVE_LYRICS_FILE=<不存在>` + `OULIVE_LYRICS="a\|i\|u"` | 歌词行 sha `bcbbdcb445894263…` | **`bcbbdcb445894263…`** | ✅ **逐字节** |
+| **(b)** legacy 文件 | `k5b1-legacy.txt`（8 行，无表头） | 歌词行 sha `521e60eb34d89bca…` | **`521e60eb34d89bca…`** | ✅ **逐字节** |
+| **(c)** 新格式文件 | `k5b1-table.txt`（8 条 `[table]`） | `31 项（首项「#!oulive-table 1」…）`（legacy 误读，**旧行为**） | `8 项（首项「く」、末项「a ず」）` | ✅ 条目次序 == legacy 一行式（见下） |
+| 次序证明 | `k5b1-table-rev.txt` vs `k5b1-legacy-rev.txt`（同一内容**逆序**） | — | 两态 **首「a ず」末「く」**、`预测预热：歌词 8 个` 同 | ✅ 次序按文件原样 |
+| BOM | `k5b1-table-bom.txt` / `k5b1-legacy-bom.txt`（UTF-8 BOM） | — | 新格式仍识别（8 项）；legacy 仍 8 项 | ✅ BOM 免疫（V100 教训） |
+
+> (c) 的差异是**唯一且刻意**的：新格式是 **opt-in**（靠表头），旧输入（无表头）不看内容、走 legacy 原语义。`k5b1-table.txt` 在中英条目数与 (b) 相同（8），首末项与 (b) 相同（`く` / `a ず`），逆序样例证明 `[table]` 次序按文件原样（不是排序/去重）。
+> **已知跨组件边界（登记，非本批缺陷）**：插件侧（`plugin/`，本轮**零 diff**）仍以 legacy 规则读同一 `lyrics.txt` 并在 activate 推 `setLyrics`（设计轮 §2.3 P7 / §3.3B）⇒ **新格式端到端（G1）需 B1b/插件批**；本批交付的是**引擎侧解析器 + 格式定型 + 旧输入不变锚**。
+
+### 步骤 4 · 兼容性自检（全绿，逐项对照记录值）
+
+| 检查 | 命令 | 结果（本轮） | 对照记录值 | 判定 |
+|---|---|---|---|---|
+| 构建 | `dotnet build OpenUtauLive.slnx -c Release` | 0 错误 | — | ✅ |
+| ABI | `scripts\verify-abi.ps1` | exit 0，**25 项全部一致** | 25/25 | ✅ |
+| 跨语言 | `scripts\cross-lang-check.ps1` | exit 0，端到端通过 | 通过 | ✅ |
+| selftest 双态 | `--selftest` classic / new(512) | 双「自检通过」、欠载 0（`artifacts/k5b1-reg-selftest-{classic,new}.txt`） | 双通过/0 | ✅ |
+| K3b B1 | `--k3b-report` | **8/8 逐位**（`46d2981a…`/`2b9fd183…`/`696037ea…`/`70756b5d…`/`d009e813…`/`0648d8b0…`/`a2aeec58…`/`f600df3b…`，与 V112/V113/V116 同）+ B1b `0.0/0.0/0 bin` | 8/8 + B1b | ✅ |
+| K3 驱动 | `--k3-driver-selftest --out artifacts\k5b1-reg-driver.md` | exit 0 | exit 0 | ✅ |
+| K4a N1/N2（合成源） | `--k4a-report`（`testdata\synth-voicebank`） | 再生 `k4a-instrument-report.md` 与记录件**逐字节相等**（3749 B） | 同 | ✅ |
+| K4a N1/N2（真实源） | `--k4a-report --lyric-file artifacts\k0-lyric-a.txt`（`OULIVE_VOICEBANK`） | 再生 `k4a-real-report.md` 与记录件**逐字节相等**（3800 B） | 同 | ✅ |
+| convert-stereo | `--convert-stereo` 两臂 | 输出 == `r11-live-mono-{classic,new}.wav`（**逐字节**） | 同 | ✅ |
+| assert-equal/reset | `--assert-equal` / `--assert-reset` | `b2159cc80073…63fa` / `342fca4644d2a61b…` | 同 | ✅ |
+
+> **selftest 峰值非确定量（既有，非本轮引入）**：`--selftest`（非 paced）的**峰值/RMS 随运行时序波动** —— 同一构建连跑 Head 与本轮各得 `{0.2804, 0.2804, 0.2725}`（RMS 各异）；**两构建分布一致**，判据仍为「**自检通过 + 欠载 0**」（派发"均值 0.2804"指波动区间中心）。**回归锚一律为逐位 sha / 文件相等**，不用墙钟/时序量（docs/11 §5 计时量规则）。
+
+### 构建指纹（`dotnet build OpenUtauLive.slnx -c Release`，0 错误）
+
+| 程序集 | 时间 | 大小 | sha256（前 16） | vs HEAD 快照 |
+|---|---|---|---|---|
+| `OuLive.Synth.dll` | 13:06:16 | 38 400 B | `85c222a82a1f8185` | **不变** |
+| `OuLive.Render.dll` | 13:06:16 | 70 144 B | `7752ff23fd6377b7` | **不变** |
+| `OuLive.Engine.dll` | 13:14:37 | **118 784 B** | **`7e967be4dc44400d`** | **变**（+`TableLoader` + 接线） |
+| `OuLive.Engine.exe` | 13:14:37 | 162 304 B | `350275c490ad73e0` | 不变（apphost） |
+| `OuLive.SynthSpike.dll` | 13:12:01 | 419 840 B | `d96a20b0170b13a5` | 不变（源码零 diff） |
+| `OuLive.Protocol.dll` | 13:06:16 | 13 312 B | `2697c5c80f8eca45` | 不变 |
+
+> **唯一变化字节 = `OuLive.Engine.dll`**（111 616 → 118 784 B），与"引擎侧唯一改动"一致。HEAD 快照（本轮改动前）见 `artifacts/k5b1-before/`（`Engine.dll 8920ab0dfc3380fb`）。
+> **注**：HEAD 快照 sha（`8920ab0d…`）与 V116 记录的 `5e83db0c…` 不同 —— 因 HEAD 含 commit `374885a`（改 `FeatureShaper.cs`/`ReportK4a.cs`，V116 之 12:43 构建早于该 commit）⇒ 属既有构建差异，**非本轮改动**。
+> **FL 部署**：本轮**未刷新** `artifacts/fl-deploy/`（引擎侧批；插件仍 legacy 读表 ⇒ 端到端 G1 待 B1b；避免误导性热部署）。
+
+### B5 ✓（只加）：偏差表 v27 → **v28**（D110–D112）
+
+**D110** **F1 表文件格式落地（opt-in 表头）**：`lyrics.txt` 出现 `#!oulive-table 1` ⇒ 走新解析（`[meta]/[bind]/[table]` + `#` 注释 + `[table]` 首列=歌词、余列 metadata）；**无表头 = legacy 裸列表，解析与日志逐字节不变**（R5 保留文件名；R7 不做 alias→oto 显式列；R11 `[meta] voicebank` 仅信息、不接运行时源）。`[bind]` **解析存储、本批零生效**（R2/B2 接线）。格式错误 ⇒ 带行号报错且**不降级为 legacy**（避免表头/段名被当音素）。
+**D111** **G5 口径改写（R1）**：`classic 分支零 diff` → **"旧输入下取词与日志逐字节不变；新行为全 opt-in"**（歌词逻辑在 `EngineHost`、两态共用，字面口径不可用）⇒ K5 无须重写 `EngineHost`；(a) env legacy / (b) legacy 文件两态**双构建逐字节**坐实。
+**D112** **K5 12 条裁定归档（R1–R12）**：R1 G5 口径改写（见 D111）｜R2 默认 CC20（`[bind]` 可覆盖 71）｜R3 note-sound=1｜R4 note 缺省关｜R5 保留 `lyrics.txt`｜R6 第一轮不做多表/切歌｜R7 第一轮不做 alias→oto 列｜R8 mtime 热载入不进第一轮｜R9 select-mode 缺省 hold｜R10 工具 `.ps1`（BOM 纪律）｜R11 `[meta]` 信息性｜R12 V 号自 V117 起。**本批=B1（R1/R2/R5/R7/R11 落地范围）**；**D109 等历史条目一字不动**（承接 v18…v27）。
+
+**命令 / 产物**：三态捕获 `artifacts/k5b1-capture.ps1` → `artifacts/k5b1-{before,after}-{a-env-legacy,b-file-legacy,c-file-modern,d-file-legacy-rev,e-file-modern-rev,k-table-bom,l-legacy-bom}.err`；错误样例 `artifacts/k5b1-bad-*.txt` + `artifacts/k5b1-bad-compare.txt`；回归 `artifacts/k5b1-reg-*.txt`（selftest/k3b/driver/k4a-*/abi/crosslang/conv/aeq/areset）；参照备份 `artifacts/k5b1-ref-k4a-{instrument,real}-report.md`；HEAD 快照 `artifacts/k5b1-before/`；主报告 `artifacts/k5b1-report.md`（含 **偏差表 v28**）。

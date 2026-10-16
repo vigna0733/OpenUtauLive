@@ -533,6 +533,12 @@ public static class Program {
         //   · 分隔符：`|` **或换行**都可以 ✓（一行一个音素最直观 ✓）
         //   · **文件存在 ⇒ 文件优先** ✓ ⇒ 旧环境变量不会再干扰 ✓
         //   · 两者都没有 ⇒ 保持默认（只有 `a`）✓
+        //
+        // **K5 B1（F1 表格式）**：同一文件里**出现 `#!oulive-table 1` 表头 ⇒ 走新解析器**
+        // （`TableLoader.ParseModern`：`[meta]/[bind]/[table]` 三段 + `#` 注释 + 行尾 metadata 列）。
+        // **没有表头 ⇒ 下面这段 legacy 裸列表解析一字未改** —— 这就是"旧输入逐字节不变"的 opt-in 锚
+        // （G5 口径，`tasks/K5` §12 R1）。`[bind]` 本批只解析存储（行为零生效，B2 才接线，R2）；
+        // `[meta] voicebank` 只打印、不改运行时音源（R11/R-30）。
         {
             string? tablePath = Environment.GetEnvironmentVariable("OULIVE_LYRICS_FILE");
             if (string.IsNullOrWhiteSpace(tablePath)) {
@@ -542,27 +548,37 @@ public static class Program {
             }
             string? source = null;
             string[] parts = Array.Empty<string>();
+            // 新格式已自行处理（含诊断/报错）⇒ 不再回落 env / 默认「a」日志（那些是 legacy 语义）。
+            bool tableFileHandled = false;
             if (File.Exists(tablePath)) {
                 string raw = File.ReadAllText(tablePath, System.Text.Encoding.UTF8);
-                parts = raw.Split(new[] { '|', '\n', '\r' }, StringSplitOptions.RemoveEmptyEntries)
-                           .Select(s => s.Trim()).Where(s => s.Length > 0).ToArray();
-                source = $"文件 {tablePath}";
-            }
-            if (parts.Length == 0) {
-                string? envLyrics = Environment.GetEnvironmentVariable("OULIVE_LYRICS");
-                if (!string.IsNullOrWhiteSpace(envLyrics)) {
-                    parts = envLyrics.Split('|', StringSplitOptions.RemoveEmptyEntries)
-                                     .Select(s => s.Trim()).Where(s => s.Length > 0).ToArray();
-                    source = "环境变量 OULIVE_LYRICS";
+                if (TableLoader.TryReadHeader(raw, out int tableVersion, out string tableHeader)) {
+                    tableFileHandled = true;
+                    LoadModernTable(host, raw, tableVersion, tableHeader, tablePath);
+                } else {
+                    // ==== legacy 裸列表（K5 之前原样；G5 铁律：旧输入逐字节不变）====
+                    parts = raw.Split(new[] { '|', '\n', '\r' }, StringSplitOptions.RemoveEmptyEntries)
+                               .Select(s => s.Trim()).Where(s => s.Length > 0).ToArray();
+                    source = $"文件 {tablePath}";
                 }
             }
-            if (parts.Length > 0) {
-                host.SetInitialLyrics(parts);
-                Console.Error.WriteLine($"[engine] 歌词表来自 {source}：{parts.Length} 项" +
-                                        $"（首项「{parts[0]}」、末项「{parts[parts.Length - 1]}」）✓");
-            } else {
-                Console.Error.WriteLine($"[engine] 没有歌词表 ⇒ 只有默认的「a」" +
-                                        $"（可以写 {tablePath}，或用 OULIVE_LYRICS ✓）");
+            if (!tableFileHandled) {
+                if (parts.Length == 0) {
+                    string? envLyrics = Environment.GetEnvironmentVariable("OULIVE_LYRICS");
+                    if (!string.IsNullOrWhiteSpace(envLyrics)) {
+                        parts = envLyrics.Split('|', StringSplitOptions.RemoveEmptyEntries)
+                                         .Select(s => s.Trim()).Where(s => s.Length > 0).ToArray();
+                        source = "环境变量 OULIVE_LYRICS";
+                    }
+                }
+                if (parts.Length > 0) {
+                    host.SetInitialLyrics(parts);
+                    Console.Error.WriteLine($"[engine] 歌词表来自 {source}：{parts.Length} 项" +
+                                            $"（首项「{parts[0]}」、末项「{parts[parts.Length - 1]}」）✓");
+                } else {
+                    Console.Error.WriteLine($"[engine] 没有歌词表 ⇒ 只有默认的「a」" +
+                                            $"（可以写 {tablePath}，或用 OULIVE_LYRICS ✓）");
+                }
             }
         }
         ScheduleFaultInjection(host, options);
@@ -582,6 +598,49 @@ public static class Program {
         Console.Error.WriteLine("[engine] 退出");
         return 0;
     }
+
+    /// <summary>
+    /// **K5 B1**：新格式表文件（`#!oulive-table N`）的引擎接线 —— 解析 → **文件级诊断日志** → 建表。
+    ///
+    /// 只在检测到新表头时调用；legacy / env 路径一字未改（G5 旧输入不变锚）。
+    /// **格式错误** ⇒ 打印**明确报错行号**，并**澄清兼容分支选择**：表头存在即**不降级为 legacy**
+    /// （降级会把表头/段名当成歌词音素），本文件不加载表（保留默认「a」）。
+    /// </summary>
+    static void LoadModernTable(EngineHost host, string raw, int version, string headerLine, string tablePath) {
+        TableFile table;
+        try {
+            table = TableLoader.ParseModern(raw, version, headerLine);
+        } catch (TableFormatException e) {
+            Console.Error.WriteLine($"[engine] **表文件格式错误**（{tablePath} 第 {e.Line} 行）：{e.Message}");
+            Console.Error.WriteLine("[engine] ⇒ 表头 `#!oulive-table` 存在 ⇒ **不降级为 legacy**" +
+                                    "（否则会把表头/段名当成歌词音素）；本文件**不加载表**（保留默认「a」）。" +
+                                    "请修正该行，或删掉表头改回 legacy 一行一式。");
+            return;
+        }
+        string sections = table.Sections.Count > 0 ? string.Join("/", table.Sections) : "（无）";
+        string span = table.Rows.Count > 0
+            ? $"（首项「{table.Rows[0].Lyric}」、末项「{table.Rows[^1].Lyric}」）"
+            : string.Empty;
+        Console.Error.WriteLine($"[engine] 表文件识别为**新格式** `{headerLine}`：来源=文件 {tablePath}；" +
+                                $"段=[{sections}]；表条目 {table.Rows.Count} 项{span} ✓");
+        foreach (string d in table.Diag) Console.Error.WriteLine($"[engine] 表文件诊断：{d}");
+        if (table.Config.Meta.Count > 0) {
+            Console.Error.WriteLine($"[engine] 表 [meta]：{DescribeKv(table.Config.Meta)}" +
+                                    "（**仅记录**，不影响运行时音源 —— R11/R-30）");
+        }
+        if (table.Config.Bind.Count > 0) {
+            Console.Error.WriteLine($"[engine] 表 [bind]：已解析存储 {table.Config.Bind.Count} 项" +
+                                    $"（**本批行为零生效**，B2 才接线 —— R2）：{DescribeKv(table.Config.Bind)}");
+        }
+        if (table.Rows.Count > 0) {
+            host.SetInitialLyrics(table.Rows.Select(r => r.Lyric).ToArray());
+        } else {
+            Console.Error.WriteLine("[engine] 表文件（新格式）没有 [table] 条目 ⇒ 只有默认的「a」");
+        }
+    }
+
+    static string DescribeKv(Dictionary<string, string> kv) =>
+        string.Join("；", kv.Select(p => $"{p.Key}={p.Value}"));
 
     // ---------------------------------------------------------------- 自检
 
