@@ -62,7 +62,8 @@ internal static class MiniHost {
     public static Result Run(string root, string voicebankDir, IReadOnlyList<NoteSpec> notes, int rate,
             int block, double seconds, bool paced, bool legato, string script, string? keySwitch,
             string[] lyrics, string outWav, string workDir, int lookaheadMs = 0, string? engineExe = null,
-            string synthK = "new", double movWindowMs = 0, double longReleaseMs = 0) {
+            string synthK = "new", double movWindowMs = 0, double longReleaseMs = 0,
+            string? lyricsFile = null, (int Cc, double Value, double AtMs)[]? ccEvents = null, int? ccEnv = null) {
         var result = new Result { Rate = rate };
         string exe = engineExe != null
             ? (Path.IsPathRooted(engineExe) ? engineExe : Path.Combine(root, engineExe))
@@ -104,6 +105,12 @@ internal static class MiniHost {
         // 歌词表优先从**文件**读（V99）：测试期间清掉环境变量，避免上一轮残留干扰。
         psi.Environment.Remove("OULIVE_LYRICS");
         psi.Environment.Remove("OULIVE_SYNTH");
+        // **K5 B2**：`[bind]` 由**引擎自读表文件**（本批插件侧零改动）⇒ 用 `OULIVE_LYRICS_FILE`
+        // 指向测试表；`OULIVE_CC_LYRIC` 显式清掉（默认 = 引擎 20），需要测 env 优先级时再由 `ccEnv` 设回。
+        psi.Environment.Remove("OULIVE_LYRICS_FILE");
+        psi.Environment.Remove("OULIVE_CC_LYRIC");
+        if (lyricsFile != null) psi.Environment["OULIVE_LYRICS_FILE"] = lyricsFile;
+        if (ccEnv is int ccEnvValue) psi.Environment["OULIVE_CC_LYRIC"] = ccEnvValue.ToString();
 
         using var proc = Process.Start(psi)!;
         var errBuf = new StringBuilder();
@@ -211,6 +218,11 @@ internal static class MiniHost {
                 long off = (long)(Math.Min(n.AtMs + n.LenMs, i + 1 < notes.Count ? notes[i + 1].AtMs : n.AtMs + n.LenMs) * rate / 1000.0);
                 evs.Add((on, (int)OuLiveEventType.NoteOn, n.Tone, 0, 1.0f));
                 evs.Add((off, (int)OuLiveEventType.NoteOff, n.Tone, 0, 0.5f));
+            }
+            // **K5 B2**：把注入的 CC 事件写进同一时间线（`n=v[@ms]`；默认 ms=0 ⇒ 先于首个音符到达）。
+            if (ccEvents != null) {
+                foreach (var cc in ccEvents)
+                    evs.Add(((long)(cc.AtMs * rate / 1000.0), (int)OuLiveEventType.Cc, cc.Cc, 0, (float)cc.Value));
             }
             long mid = (long)(seconds * 0.5 * rate);
             switch (script) {

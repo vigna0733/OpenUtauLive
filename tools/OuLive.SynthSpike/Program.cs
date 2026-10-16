@@ -124,6 +124,18 @@ internal sealed class Options {
     /// （接续源 prev voice 的凸形释放时长）。**不传 = 不设** ⇒ 引擎缺省 **160 ms 凸形**（已定案）；
     /// `=0` 显式关回 83 ms 线性。</summary>
     public double K3bLiveLongReleaseMs;
+
+    // ---------------- K5 B2（任务书 tasks/K5-歌词与音素接口.md §7 表第二行：CC 号→表下标选择器）
+    /// <summary>`--k5-b2-cc "<n>=<v>[@<ms>][,...]"`：把**下标选择 CC** 注入事件路（引擎侧 `[bind] cc=n` 生效）。
+    /// `v ∈ 0..1`（事件值；与引擎 `ev.Value` 同口径），`ms` 默认 0（先于首个音符到达）。</summary>
+    public string? K5b2Cc;
+    /// <summary>`--k5-b2-table <path>`：给引擎子进程的 `OULIVE_LYRICS_FILE`（引擎自读 `[bind]`；
+    /// 本批插件侧零改动 —— 注册表由引擎自读）。</summary>
+    public string? K5b2Table;
+    /// <summary>`--k5-b2-env-cc <n>`：给引擎子进程设 `OULIVE_CC_LYRIC=n`（测 env 覆盖 `[bind] cc` 的优先级）。</summary>
+    public int? K5b2EnvCc;
+    /// <summary>`--k5-b2-report`：K5 B2 **CC 选择器仪器报**（数字矩阵 + 交付 wav + activate-log）。</summary>
+    public bool K5b2Report;
     /// <summary>`--k3b-step "wav,fromFrame,toFrame"` ×2：morph 窗谱步进对照（B3）。</summary>
     public string? K3bStepA, K3bStepB;
 
@@ -213,6 +225,7 @@ public static class Program {
 
         // K3b：morph 窗步进对照（只读两段 wav）与微型宿主（真引擎进程）——都不需要尖峰上下文。
         if (_opt.K3bStepA != null) return ReportK3b.Step(root, _opt.K3bStepA, _opt.K3bStepB!);
+        if (_opt.K5b2Report) return ReportK5b2.Run(root, _opt);
         if (_opt.K3bLive) return RunK3bLive(root);
         if (_opt.K3bpNotes != null) return ReportK3bp.Repro(root);
 
@@ -265,10 +278,12 @@ public static class Program {
             : Array.Empty<string>();
 
         bool legato = _opt.K3bLiveLegato != "off";
+        var ccEvents = ParseCcEvents(_opt.K5b2Cc);
         var r = MiniHost.Run(root, voicebank, notes, _opt.Rate, _opt.K3bLiveBlock, _opt.K3bLiveSeconds,
             _opt.K3bLivePaced, legato, _opt.K3bLiveScript, _opt.K3bLiveKeySwitch, lyrics, outWav, work,
             _opt.K3bLiveLookaheadMs, _opt.K3bLiveEngine, _opt.K3bLiveSynthK,
-            _opt.K3bLiveMovWindowMs, _opt.K3bLiveLongReleaseMs);
+            _opt.K3bLiveMovWindowMs, _opt.K3bLiveLongReleaseMs,
+            _opt.K5b2Table, ccEvents, _opt.K5b2EnvCc);
 
         Console.WriteLine("== K3b 微型宿主（节奏检查器，真引擎进程）==");
         Console.WriteLine($"  音源/采样率      {voicebank} / {r.Rate} Hz");
@@ -278,6 +293,9 @@ public static class Program {
                           $"｜窗={(_opt.K3bLiveMovWindowMs > 0 ? $"{_opt.K3bLiveMovWindowMs:F0} ms（CLI）" : "缺省 80 ms")}" +
                           $"｜长释出={(_opt.K3bLiveLongReleaseMs > 0 ? $"{_opt.K3bLiveLongReleaseMs:F0} ms 凸形（CLI）" : "缺省 160 ms 凸形")}");
         Console.WriteLine($"  音符序列         {string.Join(" ", notes.Select(n => $"{n.Tone}@{n.AtMs:F0}+{n.LenMs:F0}"))}");
+        if (ccEvents != null || _opt.K5b2Table != null || _opt.K5b2EnvCc != null)
+            Console.WriteLine($"  K5 B2 注入       表={_opt.K5b2Table ?? "（未指定）"}｜CC={_opt.K5b2Cc ?? "（无）"}" +
+                              $"｜env OULIVE_CC_LYRIC={(_opt.K5b2EnvCc?.ToString() ?? "（已清除 ⇒ 引擎缺省 20）")}");
         Console.WriteLine($"  读取帧数/欠载    {r.ReadFrames}/{_opt.Rate * _opt.K3bLiveSeconds:F0}｜**欠载块 {r.Underruns}**" +
                           (r.Underruns > 0 ? $"（首次 @{r.FirstUnderrunMs:F1} ms）" : ""));
         Console.WriteLine($"  峰值 / RMS       {r.Peak:F4} / {r.Rms:F5}｜按键→首样本 {r.FirstSoundMs:F1} ms");
@@ -389,6 +407,10 @@ public static class Program {
                 case "--k3b-live-synthk": o.K3bLiveSynthK = Value("--k3b-live-synthk") ?? "new"; break;
                 case "--k3b-live-mov-window-ms": o.K3bLiveMovWindowMs = double.Parse(Value("--k3b-live-mov-window-ms") ?? "0"); break;
                 case "--k3b-live-long-release-ms": o.K3bLiveLongReleaseMs = double.Parse(Value("--k3b-live-long-release-ms") ?? "0"); break;
+                case "--k5-b2-cc": o.K5b2Cc = Value("--k5-b2-cc"); break;
+                case "--k5-b2-table": o.K5b2Table = Value("--k5-b2-table"); break;
+                case "--k5-b2-env-cc": o.K5b2EnvCc = int.Parse(Value("--k5-b2-env-cc") ?? "20"); break;
+                case "--k5-b2-report": o.K5b2Report = true; break;
                 case "--k3bp-repro": o.K3bpNotes = Value("--k3bp-repro"); break;
                 case "--k3bp-notes": o.K3bpNotes = Value("--k3bp-notes"); break;
                 case "--k3bp-ms": o.K3bpMs = double.Parse(Value("--k3bp-ms") ?? "800"); break;
@@ -423,6 +445,7 @@ public static class Program {
         if (!o.Help && !o.Report && !o.ListAliases && !o.K1Report && !o.K1Ab && !o.K1Stats && !o.K1Ladder && !o.K1cProbe
             && !o.K1cContinuity && !o.K2Report && !o.K2Ab && !o.K3DriverSelfTest && !o.K3bReport && !o.K3bLive
             && !o.K4aReport && !o.K4aAb && !o.K4aAbTension3x && o.K4aDumpFrameAp == null
+            && !o.K5b2Report
             && o.Legato == null && o.ConvertStereoIn == null && o.K3bStepA == null && o.K3bpNotes == null) {
             if (o.Synth is not ("classic" or "pulse" or "harmonic")) {
                 throw new ArgumentException("必须指定 --synth {classic,pulse,harmonic}");
@@ -437,6 +460,32 @@ public static class Program {
         if (o.ModDepth < 0 || o.ModDepth > 8) throw new ArgumentException("--mod-depth 必须在 0..8（B12 爬梯轮放宽上界）");
         if (o.Rate is not (44100 or 48000)) throw new ArgumentException("--rate 只支持 44100 / 48000");
         return o;
+    }
+
+    /// <summary>
+    /// **K5 B2**：解析 `--k5-b2-cc "<n>=<v>[@<ms>][,...]"`。
+    /// `n` = CC 号（0–127）、`v` = 事件值（0..1，与引擎 `ev.Value` 同口径）、`ms` = 注入时刻（默认 0）。
+    /// </summary>
+    internal static (int Cc, double Value, double AtMs)[]? ParseCcEvents(string? spec) {
+        if (string.IsNullOrWhiteSpace(spec)) return null;
+        var list = new List<(int, double, double)>();
+        foreach (string item in spec.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)) {
+            string s = item;
+            double atMs = 0;
+            int at = s.IndexOf('@');
+            if (at >= 0) {
+                atMs = double.Parse(s[(at + 1)..].Trim(), System.Globalization.CultureInfo.InvariantCulture);
+                s = s[..at];
+            }
+            int eq = s.IndexOf('=');
+            if (eq <= 0) throw new ArgumentException($"--k5-b2-cc 项应为 n=v[@ms]，得到 \"{item}\"");
+            int cc = int.Parse(s[..eq].Trim());
+            double value = double.Parse(s[(eq + 1)..].Trim(), System.Globalization.CultureInfo.InvariantCulture);
+            if (cc is < 0 or > 127) throw new ArgumentException($"--k5-b2-cc CC 号越界：{cc}");
+            if (value is < 0 or > 1) throw new ArgumentException($"--k5-b2-cc 值须 0..1：{value}");
+            list.Add((cc, value, atMs));
+        }
+        return list.ToArray();
     }
 
     /// <summary>接受十进制与 0x 十六进制（K1 的 `--mod-seed` 默认 0x4B31）。</summary>
@@ -526,6 +575,10 @@ public static class Program {
               --k3b-live-workdir <dir>                   引擎日志落盘目录
               --k3b-live-mov-window-ms <ms>              morph 窗长地板（窗 = max(oto overlap, ms)）；不传 = 引擎缺省 80 ms = 8 帧（K3b-3 定案）；0 = 关回 oto
               --k3b-live-long-release-ms <ms>            接续源 prev 凸形释放；不传 = 引擎缺省 160 ms 凸形（K3b-3 定案）；0 = 关回 83 ms 线性
+          --k5-b2-report         K5 B2：CC 号→表下标选择器仪器报（数字矩阵 + 交付 wav + activate-log）
+          --k5-b2-cc "<n>=<v>[@<ms>][,...]"  K5 B2：注入下标选择 CC（引擎侧 [bind] cc=n 生效；v∈0..1；默认 ms=0）
+          --k5-b2-table <path>   K5 B2：给引擎子进程的 OULIVE_LYRICS_FILE（引擎自读 [bind]；插件侧零改动）
+          --k5-b2-env-cc <n>     K5 B2：给引擎子进程设 OULIVE_CC_LYRIC=n（测 env 覆盖 [bind] cc）
           --k3b-step "wav,from,to" "wav,from,to"    K3b/B3：morph 窗谱步进对照（K2 裁K2-3 口径）
           --k3bp-repro "aliasA:toneA,aliasB:toneB"  K3bp-2：A#→清音谷→G# 两音链**离线复现**（build=BuildChain，核=harmonic+ampSqrt，窗=80ms）
               --k3bp-ms <ms>             两音符长度（默认 800）

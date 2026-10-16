@@ -3907,3 +3907,109 @@ dotnet run --project tools\OuLive.SynthSpike -c Release --no-build -- --voiceban
 **D114** **G1 语义 = 冷载入**（登记，R8）：改 `lyrics.txt` 后需**重启插件/FL**（下次启动生效）；本批**不做** mtime 热载入，**不改** `OULIVE_LYRICS` env。**D110–D112 等历史条目一字不动**（承接 v18…v28）。
 
 **命令 / 产物**：E2E 捕获 `artifacts/k5b1b-e2e.ps1`（`Start-Process` 重定向，避免管道阻塞）→ `artifacts/k5b1b-{modern8,modern9,jp8,jprev,jpbom,legacy8,legacybom,bad1..bad5}.log`；证据 `artifacts/k5b1b-e2e-evidence.txt`；双端行序/错误对照 `artifacts/k5b1b-parity.ps1` + `artifacts/k5b1b-parity.txt` + `artifacts/k5b1b-engine-rows.txt`；BOM/唯一 token 表 `artifacts/k5b1b-table{,-9}.txt`；HEAD 插件对照 `artifacts/k5b1b-before-*.log`；回归 `artifacts/k5b1b-reg-*.txt`；参照/再生 `artifacts/k5b1-ref-k4a-*.md` / `artifacts/k5b1b-new-k4a-*.md`；工件 `artifacts/k5b1b-ou_live_clap.clap`；主报告 `artifacts/k5b1b-report.md`（含 **偏差表 v29**）。
+
+---
+
+## V119 · K5 B2：绑定注册表激活（`[bind]` cc/cc-mode/cc-base）+ CC 号→表下标选择器（**G2 数字门**）
+
+**依据**：`tasks/K5-歌词与音素接口.md` §12 裁K5（R2/R9）+ §7 表第二行（B2 批 = **G2 + CC 注入测试钩子**）；设计轮 `artifacts/k5-design-proposal.md` §3-F2（绑定注册表字段）/ §2.2（CC 占用总账）/ §5.1-B2。基线 = HEAD **`580ebec`**（B1b 已入库）。**引擎自读注册表**（`TableLoader` 已存 `TableConfig`）⇒ **`plugin/` 本批零 diff**（§3-F2 建议路线；无矛盾）。**白名单**：`engine/OuLive.Engine/{EngineHost,Program}.cs` + `tools/OuLive.SynthSpike/*` + `docs/04/07`（报告 §9）。
+
+**classic 口径（承接 R1/D111）**：CC 选择逻辑在 `EngineHost`、**classic/new 两态共用**（K3 起即如此）。本批的"零变化"判据 = **旧输入（无 `[bind]`）下取词与日志逐字节不变**；`linear` 分支的 V97 原语句**逐字保留**（`direct` 为新 opt-in 分支）。
+
+### 步骤 1 · 实现（引擎侧 `[bind]` 激活 + SynthSpike 注入钩子）
+
+- **`EngineHost.cs`**：`[bind]` 激活点 `ApplyBindRegistry(...)`（`cc` / `cc-mode` / `cc-base`；`select-mode` 缺省 `hold` = 现状）。优先级 **`OULIVE_CC_LYRIC` 显式值 > `[bind] cc` > 20（R2 缺省）**；`cc=`（空）⇒ 关闭 CC 选择。`linear` = V97 现状 `round(v×(N−1))`（**原语句未改**）；`direct` = `round(v×127) − cc-base`（新 opt-in）；`cc-mode=block` 在 §3-F2 缺"区间字段" ⇒ **不猜**（记诊断、按 linear）。
+- **`Program.cs`**：`LoadModernTable` 解析后调用 `ApplyBindRegistry` 并打印 activate-log（旧 `"已解析存储…本批行为零生效"` 句**改**为 `"激活 N 项 ⇒ …"`）。**legacy/env 路径一字未改**。
+- **SynthSpike**：`--k5-b2-cc "<n>=<v>[@<ms>]"`（事件环注入 CC）、`--k5-b2-table <path>`（引擎子进程 `OULIVE_LYRICS_FILE`）、`--k5-b2-env-cc <n>`（测 env 优先级）、`--k5-b2-report`（全段仪器报，`ReportK5b2.cs` 新文件）；`MiniHost` 清 `OULIVE_LYRICS_FILE`/`OULIVE_CC_LYRIC` 后再按参数设（测试确定性）。
+- **集成点 2.0（判据澄清，未见路线矛盾）**：派发文本把 `cc-mode` 写成 `hold`，而设计 §3-F2 里 `hold` 属于 **`select-mode`**（R9 缺省）。本批按**权威格式 §3-F2**落地：`cc-mode ∈ {linear,direct}`、`select-mode` 缺省 `hold`（`once` 派发明示"瞬时值模式取消"⇒ 不做）。
+
+### 步骤 2 · 参数化差异（含 env 优先级实测）
+
+同一个 `[bind] cc=71` 表（`artifacts/k5b2-table-bind48.txt`，N=48），**只改环境变量/注入**：
+
+| 场景 | 表 | env `OULIVE_CC_LYRIC` | 注入 | 生效 CC | 观测 |
+|---|---|---|---|---|---|
+| 缺省 `[bind]` 生效 | `cc=71` | 未设 | CC71=0.50 | 71 | 音素 #25/48「- き」✅ |
+| **env 夺权** | `cc=71` | **20** | CC20=0.50 | **20** | 音素 #25/48「- き」✅（`[bind] cc=71` 不夺权） |
+| **env 抑制 [bind]** | `cc=71` | **20** | CC71=0.50 | 20 | **不出现** `歌词选择 CC71` ✅ |
+| 对照（无 `[bind]`） | 无 | 未设 | CC20=0.50 | **20（legacy 缺省）** | 音素 #25/48「- き」✅ |
+
+### 步骤 3 · K5-G2 数字矩阵（N=48，`[bind] cc=71` linear）
+
+一次 paced 长跑注入 7 档 CC 值（`artifacts/k5b2-instrument.md` §2）：期望 `round(v×47)`。
+
+| CC 值 | 0.00 | 0.25 | 0.49 | **0.50** | 0.51 | 0.75 | 1.00 |
+|---|---|---|---|---|---|---|---|
+| 期望（1 基） | 1 | 13 | 24 | **25（=N/2 中部）** | 25 | 36 | 48 |
+| 观测（引擎日志） | #1 | #13 | #24 | **#25** | #25 | #36 | #48 |
+| 判定 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+
+> **中部值带（N=48）**：0.49→#24、0.50→#25、0.51→#25 ⇒ 中界在 0.50（`round(23.5)=24` = C# **banker's/ToEven**，与 `Math.Round` 缺省一致）。**错试** = 0.49（相邻带）确实落在 #24（非 #25），边界可辨。
+
+### 步骤 4 · 交付 wav + activate-log（`[bind] cc=71`）
+
+| 交付件 | 场景 | 观测 | 峰值 |
+|---|---|---|---|
+| `artifacts/k5b2-cc71-mid.wav` | 读 `cc=71`，注入 0.50 ⇒ 表下标 #25「- き」 | ✅ | 0.3123 |
+| `artifacts/k5b2-cc71-b.wav` | 读 `cc=71`，注入 0.75 ⇒ 表下标 #36「- ぐ」 | ✅ | 0.2580 |
+| `artifacts/k5b2-cli-cc71.wav` | 独立 CLI 钩子（`--k3b-live --k5-b2-table … --k5-b2-cc 71=0.5`） | #25「- き」✅ | 0.3123 |
+
+**activate-log（引擎启动自读 `[bind]`，`artifacts/k5b2-cli-engine.err.txt`）**：
+
+```text
+[engine] 表文件识别为**新格式** `#!oulive-table 1`：来源=文件 …\k5b2-table-bind48.txt；段=[bind/table]；表条目 48 项（首项「* あ」、末项「- じ」） ✓
+[engine] 表 [bind]：激活 2 项 ⇒ 歌词选择 CC=71｜cc-mode=linear｜cc-base=0｜cc=71；cc-mode=linear
+[engine] 歌词选择 CC71 = 64 ⇒ 音素 #25/48「- き」（下一个音符用它 ✓；顺序指针接到它之后 ✓）
+```
+
+### 步骤 5 · classic 零 diff 证据（**旧输入逐字节 + 边界零 diff**）
+
+`artifacts/k5b1-capture.ps1 -Tag b2` 复跑；取 `[engine]` 的**歌词相关行**对 B1/B1b 记录件：
+
+| 组 | 输入 | 判定 |
+|---|---|---|
+| (a) env legacy `OULIVE_LYRICS="a\|i\|u"` | 无表头 | ✅ **逐字节**（vs `k5b1-b1b-a-env-legacy.err` / `k5b1-after-*`） |
+| (b) legacy 文件（8 行，无头） | 无表头 | ✅ **逐字节** |
+| (d) legacy 逆序 / (e) 新格式无 `[bind]` 逆序 | — | ✅ **逐字节** |
+| (l) legacy + BOM | — | ✅ **逐字节** |
+| (c)/(k) **新格式含 `[bind]`** | `k5b1-table{, -bom}.txt` | **唯一且刻意变化**：`[bind]` 行由"零生效"变为"激活 ⇒ 歌词选择 CC=20（env 夺权）"；其余行（含取词路径）不变 |
+
+- **classic 离线路（引擎 classic 锚）**：`--render-range --note 55:200:1500`（wav16 `data` chunk）sha = `ecd3baeed3a0cc4dfa92a586650cc5ed8e9f8e4458b22133bb6e64fc59f5301b` ✅（== V118 记录值）。
+- **源码 diff 形状**：`EngineHost.cs` **删除仅 2 行**（`_ccLyric` 字段声明改为 env/生效双字段）+ 其余全为**新增**（`ApplyBindRegistry` / 注释 / `direct` 分支）；`EngineHost` 的 `linear` 分支等 V97 语句**文本零改**（`git diff --unified=0` 无该区删除）。`Program.cs` 删除 4 行（`[bind]` 日志句，刻意）。**边界零 diff**：`plugin/`、`shared/`、`engine/OuLive.Synth/`、`engine/OuLive.Render/`、`docs/10/11/12`、`scripts/` 全空。
+
+### 步骤 6 · 全量 K 锚重跑（照 B1b 清单）
+
+| 锚 | 值 | 判定 |
+|---|---|---|
+| ABI `verify-abi.ps1` | **25/25** | ✅ |
+| 跨语言 `cross-lang-check.ps1` | 端到端通过 | ✅ |
+| selftest classic / new(512) | 双「自检通过」、欠载 0 | ✅ |
+| K3b `--k3b-report` | **8/8 逐位**（`46d2981a…`/`2b9fd183…`/`696037ea…`/`70756b5d…`/`d009e813…`/`0648d8b0…`/`a2aeec58…`/`f600df3b…`）+ B1b `0.0/0.0/0 bin` | ✅ |
+| K3 驱动 `--k3-driver-selftest` | 「阶段二自证判定：**三项全绿**」 | ✅ |
+| K4a N1/N2（合成源） | 再生 `k4a-instrument-report.md` == 记录件（`5908ef06…`）**逐字节** | ✅ |
+| K4a N1/N2（真实源） | 再生 `k4a-real-report.md`（`--art-prefix k4a-real --lyric-file <同记录件路径>`）== 记录件（`ca52e632…`）**逐字节** | ✅ |
+| `--convert-stereo` 两臂 | == `r11-live-mono-{classic,new}.wav`（**逐字节**） | ✅ |
+| engine classic 锚 | `ecd3baeed3a0cc4d…f5301b` | ✅ |
+| `ou_live_clap_check.exe <clap> 2` | 「CLAP 壳通过」（须 `OULIVE_ENGINE_EXE`） | ✅ |
+| **K5-G2 仪器报**（新） | `--k5-b2-report` 全绿（矩阵 + env + direct + 交付 wav） | ✅ |
+
+> 回归输出 `artifacts/k5b2-reg-*.txt`；报错/证据 `artifacts/k5b2-*.{err.txt,md,wav}`。
+
+### 构建指纹（`dotnet build OpenUtauLive.slnx -c Release`，0 错误）
+
+| 程序集 | 时间 | 大小 | sha256（前 16） | vs HEAD |
+|---|---|---|---|---|
+| **`OuLive.Engine.dll`** | 13:52:31 | **120 832 B** | **`E902C09C1DE35D92`** | **变**（+`ApplyBindRegistry` + `direct` 分支） |
+| `OuLive.Engine.exe` | 13:52:31 | 162 304 B | `657E3B514E0547B3` | 变（apphost 重打包） |
+| **`OuLive.SynthSpike.dll`** | 14:11:42 | **434 688 B** | **`461BD09E35F11991`** | **变**（+K5 B2 CLI + 仪器报） |
+| `OuLive.Synth.dll` | 13:44:29 | 38 400 B | `9F39F3F300FD7BFB` | 不变 |
+| `OuLive.Render.dll` | 13:44:29 | 70 144 B | `70A242D06BD55E6F` | 不变 |
+
+> **`plugin/` 未重编**（源码零 diff；`.clap` 仍 `94B3E52B…`/B1b 交付件）。
+
+### B5 ✓（只加）：偏差表 v29 → **v30**（D115–D116）
+
+**D115** **`[bind]` 注册表激活 + CC 号→表下标选择器（G2）**：`EngineHost.ApplyBindRegistry` 解析 `[bind]` 的 `cc`/`cc-mode`/`cc-base`（`select-mode` 缺省 `hold` = 现状）；引擎**自读表文件**（插件侧零改动，§3-F2 建议路线）。`linear`（缺省）= V97 现状 `round(v×(N−1))`（原语句逐字未改）；`direct` = `round(v×127) − cc-base`（新 opt-in）；`cc-mode=block` 因 §3-F2 缺区间字段**不猜**（诊断 + linear）。测试钩子：SynthSpike `--k5-b2-cc` / `--k5-b2-table` / `--k5-b2-env-cc` / `--k5-b2-report`。**判据澄清（集成点 2.0）**：派发把 `cc-mode` 写作 `hold`，实为 `select-mode`（R9）；按权威 §3-F2 落地。
+**D116** **`[bind]` 与 env 的优先级组**：**`OULIVE_CC_LYRIC` 显式值 > `[bind] cc` > 20（R2 缺省）**——env 一旦显式设定即夺权（与 legacy 同优先级，兼容既有部署与 `artifacts/CC20_音素对照表.md`）；无 `[bind]` ⇒ 一切照旧（20 = legacy）。`cc=`（空）⇒ 关闭 CC 选择。**D113–D114 等历史条目一字不动**（承接 v18…v29）。
+
+**命令 / 产物**：仪器报 `artifacts/k5b2-instrument.md`（`--k5-b2-report`）；表 `artifacts/k5b2-table-{bind48,none48,direct48}.txt`；交付 wav `artifacts/k5b2-cc71-{mid,b}.wav` + `k5b2-cli-cc71.wav`；activate-log/引擎 stderr `artifacts/k5b2-cli-engine.err.txt`；classic 证据 `artifacts/k5b1-b2-*.err`（对 `k5b1-after-*`/`k5b1-b1b-*`）；回归 `artifacts/k5b2-reg-*.txt`；主报告 `artifacts/k5b2-report.md`（含 **偏差表 v30**）。

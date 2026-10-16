@@ -122,8 +122,20 @@ public sealed class EngineHost : IDisposable {
     /// <summary>**V97**：由 CC 选中的歌词下标（-1 = 没选过 ⇒ 走顺序消耗 ✓）。</summary>
     int _lyricSelect = -1;
 
-    /// <summary>**V97**：歌词选择 CC 号（`OULIVE_CC_LYRIC`，默认 20 ✓）。</summary>
-    readonly int _ccLyric = ParseEnv("OULIVE_CC_LYRIC", 20);
+    /// <summary>**V97/V119**：`OULIVE_CC_LYRIC` 的**显式**值（未设 = -1）。用于 `[bind] cc` 的优先级判定：
+    /// env 显式设定 ⇒ 覆盖 `[bind] cc`（与 legacy 同优先级，兼容既有部署）。</summary>
+    readonly int _ccLyricEnv = ParseEnv("OULIVE_CC_LYRIC", -1);
+
+    /// <summary>**V97 / K5 B2**：当前生效的歌词选择 CC 号。优先级（R2/V119）：
+    /// **`OULIVE_CC_LYRIC` 显式值 &gt; `[bind] cc` &gt; 20（缺省）**；`[bind] cc=`（空）⇒ -1 = 关闭 CC 选择。</summary>
+    int _ccLyric = ParseEnv("OULIVE_CC_LYRIC", 20);
+
+    /// <summary>**K5 B2**：`[bind] cc-mode`。`linear`（缺省）= V97 现状 `round(v×(N−1))`；
+    /// `direct` = `round(v×127) − cc-base`。其余（如 `block`，§3-F2 未定义区间字段）⇒ 记诊断、按 linear（不猜）。</summary>
+    string _ccMode = "linear";
+
+    /// <summary>**K5 B2**：`[bind] cc-base`（`direct` 模式的减法基；0 = 内部 0 基）。</summary>
+    int _ccBase;
 
     // ---- K3b 实时连音（相邻音符特征域 morph；只在 new 态存在，classic 完全不可见）
     /// <summary>**K3b-3 定案缺省**（所有者 T12-160 终裁）：morph 窗地板 80 ms（8 帧）= <c>TransConfig.WindowFloorMs</c> 缺省。</summary>
@@ -482,6 +494,74 @@ public sealed class EngineHost : IDisposable {
             _lyrics = list;
             _lyricIndex = 0;
         }
+    }
+
+    /// <summary>
+    /// **K5 B2**：`[bind]` 注册表激活。本批生效字段：`cc` / `cc-mode` / `cc-base`；
+    /// `select-mode` 缺省 **hold**（= V97 现状：CC 持值 = 持续选择；瞬时 `once` 本批不做 —— R9 + 派发"瞬时值模式取消"）。
+    ///
+    /// **优先级（兼容既有部署，R2/D116）**：`OULIVE_CC_LYRIC` **显式**值 &gt; `[bind] cc` &gt; **20**（缺省）。
+    /// 即：无 `[bind]` ⇒ 一切照旧（20 = legacy）；有 `[bind] cc=71` 且 env 未设 ⇒ 生效 71；
+    /// 一旦 env 显式设定（如 20）⇒ `[bind] cc` **不夺权**（与 legacy 的 env 优先级一致）。
+    ///
+    /// 返回**启动日志描述**（无相关字段时为空串）。解析只在此处做，之后渲染线程只读。
+    /// </summary>
+    public string ApplyBindRegistry(IReadOnlyDictionary<string, string> bind) {
+        if (bind.Count == 0) return string.Empty;
+        var notes = new List<string>();
+
+        // ---- cc（env 优先；空值 = 关闭 CC 选择，§3-F2）
+        if (bind.TryGetValue("cc", out string? ccRaw)) {
+            string ccTrim = ccRaw.Trim();
+            if (_ccLyricEnv >= 0) {
+                notes.Add($"cc={ccTrim} 被环境变量 OULIVE_CC_LYRIC={_ccLyricEnv} 覆盖（env 优先 ⇒ 兼容 legacy）");
+            } else if (ccTrim.Length == 0) {
+                _ccLyric = -1;
+                notes.Add("cc=（空）⇒ 关闭 CC 选择");
+            } else if (int.TryParse(ccTrim, out int cc) && cc is >= 0 and <= 127) {
+                _ccLyric = cc;
+                notes.Add($"cc={cc}");
+            } else {
+                notes.Add($"cc=`{ccTrim}` 非法（须 0–127 或空）⇒ 忽略，沿用 {_ccLyric}");
+            }
+        }
+
+        // ---- cc-mode（linear / direct；block 未定义区间字段 ⇒ 不猜）
+        if (bind.TryGetValue("cc-mode", out string? modeRaw)) {
+            string mode = modeRaw.Trim().ToLowerInvariant();
+            if (mode is "linear" or "direct") {
+                _ccMode = mode;
+                notes.Add($"cc-mode={mode}");
+            } else if (mode.Length == 0) {
+                notes.Add("cc-mode=（空）⇒ 按缺省 linear");
+            } else {
+                notes.Add($"cc-mode=`{modeRaw.Trim()}` 本批未实现（只认 linear/direct）⇒ 按 linear");
+            }
+        }
+
+        // ---- cc-base（仅 direct 有意义；仍解析以便日志自明）
+        if (bind.TryGetValue("cc-base", out string? baseRaw)) {
+            if (int.TryParse(baseRaw.Trim(), out int b)) {
+                _ccBase = b;
+                notes.Add($"cc-base={b}");
+            } else {
+                notes.Add($"cc-base=`{baseRaw.Trim()}` 非法（须整数）⇒ 忽略");
+            }
+        }
+
+        // ---- select-mode（R9 缺省 hold = 现状；once 本批不做）
+        if (bind.TryGetValue("select-mode", out string? selRaw)) {
+            string sel = selRaw.Trim().ToLowerInvariant();
+            if (sel == "hold" || sel.Length == 0) {
+                notes.Add("select-mode=hold（缺省 = 现状：CC 持值持续选择）");
+            } else {
+                notes.Add($"select-mode=`{selRaw.Trim()}` 本批未实现（只认 hold）⇒ 按 hold");
+            }
+        }
+
+        string active = _ccLyric < 0 ? "（关闭）" : _ccLyric.ToString();
+        return $"歌词选择 CC={active}｜cc-mode={_ccMode}｜cc-base={_ccBase}" +
+               (notes.Count > 0 ? "｜" + string.Join("；", notes) : "");
     }
 
     int PredictivePrewarm() {
@@ -1274,9 +1354,22 @@ public sealed class EngineHost : IDisposable {
             case OuLiveEventType.Cc: {
                 // **V97：歌词选择 CC 优先** ✓ —— 必须在参数映射**之前**判断 ✓
                 // （否则用户若把 20 映射成某个参数，就会互相打架 ✗）。
+                // **K5 B2**：`_ccLyric` 现由 `[bind] cc` 决定（env `OULIVE_CC_LYRIC` 仍最高优先，见 ApplyBindRegistry）；
+                // `_ccMode=linear` 走 V97 原语句（**逐字节不变**），`direct` 为新 opt-in 分支。
                 if (ev.A == _ccLyric) {
                     int n = 0;
                     lock (_lyricLock) n = _lyrics.Length;
+                    // **K5 B2**：`direct` 模式 = 新 opt-in 分支（先返回）；其余（含缺省 `linear`）走下方 **V97 原语句**。
+                    if (_ccMode == "direct" && n > 0) {
+                        int raw = (int)Math.Round(Math.Clamp(ev.Value, 0.0, 1.0) * 127.0);
+                        _lyricSelect = Math.Clamp(raw - _ccBase, 0, n - 1);
+                        if (_lyricLogDue()) {
+                            Console.Error.WriteLine(
+                                $"[engine] 歌词选择（direct）CC{ev.A} = {raw} − base {_ccBase} ⇒ 音素 #{_lyricSelect + 1}/{n}「{_lyrics[_lyricSelect]}」" +
+                                $"（下一个音符用它 ✓；顺序指针接到它之后 ✓）");
+                        }
+                        break;
+                    }
                     if (n > 0) {
                         double v = Math.Clamp(ev.Value, 0.0, 1.0);
                         int idx = (int)Math.Round(v * (n - 1));
