@@ -94,7 +94,7 @@
 | F-3 | 四旋钮固定盯默认 CC1/11/2/4，**若工程用非默认 setMapping 则不跟随** | owner 待验项（docs/07 §11.4 已标）；MVP 不做跟随；若你 FL 用 CH 题 setMapping 请报 |
 | F-4 | U1 定案（embedded）已入 §16 | 关 |
 
-| F-5 | **S2 排空回调的 LogLine 文件写入在音频线程**（cap 64 条、纯诊断）——终审⚠不阻塞 | **S3 派发必修**：音频线程只置计数器，LogLine 移主线程（WM_TIMER/事件驱动 flush）；判据 = 音频线程代码零文件 I/O |
+| F-5 | **S2 排空回调的 LogLine 文件写入在音频线程**（cap 64 条、纯诊断）——终审⚠不阻塞 | ✅ **已落（S2b 顺带，v36/D128）**：音频线程诊断全部改走**无锁日志环**（`PluginGui::AudioLog`），**主线程**（GUI `WM_TIMER` / `destroy` / 插件 `deactivate`）排空后经 `LogLine` 落盘 ⇒ **音频线程代码零文件 I/O**（`grep LogLine plugin/src/plugin.cpp` 剩余命中全在主线程）。证据 `docs/04` V125 步骤 3 |
 
 ---
 
@@ -104,3 +104,17 @@
   (1) 顶部标题行截断（"breathiness /" 被裁）；(2) 值列/标签列不齐（行标签宽度不一、CC 注释有的有有的掉）；(3) 底部 `mode: embedded (parent` 溢出；④ 系统默认字体+无配色，与 FL 暗色面板格格不入。
 - 处置：**S2b 外观抛光批**（规范见派发文本 §18 规范块）：360×240 + Segoe UI + 暗色配色 + 固定三列布局 + 省略号兜底；K 锚/GDI 全量复跑不变。
 - Q3 外观终裁在 S2b 后由 owner 新截图判；当前判词"目前可以（功能）"已留档。
+- **S2b 落定（2026-10-16）**：四糙点全修（见 `docs/04` **V125** 步骤 2 新旧截图对照）；F-5 一并落定（§17 打勾）。语义零变化：P0 小环/`PushCc`/`kCcMap`/参数 ID 0..4 未动；K 锚全绿、abi raw IDENTICAL S1、对拍四通道 memcmp 全同、GDI 50 循环 delta=0。偏差 **v36**（**D128**=S2b 外观抛光+F-5 落定 / **D129**=省略号·字体·配色三规范归档）。**待 owner 新截图复判（Q3）**。
+
+---
+
+## 19. 新需求登记：设备 MIDI CC ↔ 滑条双向链接（owner，2026-10-16）
+
+**owner 问**："如何把自己设备的 MIDI CC 链接到插件滑块"。
+
+- **今天已可用**：① 控制器直发 CC1/11/2/4 → kCcMap（UI 滑条=同路第二入口，S2 对拍字节等价）；② FL 原生 Link to controller → CLAP params 0..4（任意 CC 桥接，无插件改码）——owner 待实测，菜单路径随 FL 版本，实测后补 docs/07。
+- **缺口（S2c 批，S2b 落地后派发——同文件不并行）**：
+  - **S2c-a 视觉跟随**：process() 收到 kCcMap 四通道 CC → 状态快照（无锁，复用 S2 SPSC 模式）→ GUI 线程 WM_TIMER 刷新 TBM_SETPOS——"硬件推子动，屏上滑条跟着走"；
+  - **S2c-b 绑定开放**（K5 [bind] 精神）：四旋钮 CC 号可配（外部表/扩展 [bind] 段/MIDI-learn 三方案由设计论证择一）——同时了结 F-3（跟随 setMapping 或显式覆盖）；
+  - **S2c-c（仅登记不默认做）**：滑条动作上报宿主自动化（param 事件外发）——若 owner 要 FL 录自动化再立项。
+- 顺序：**S2b（外观，进行中）→ S2c（本节）→ S3 状态显示 → S4 点选 → S1c-VST3**。
