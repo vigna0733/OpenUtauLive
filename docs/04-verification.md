@@ -4113,3 +4113,101 @@ dotnet run --project tools\OuLive.SynthSpike -c Release --no-build -- --voiceban
 > D115/D116 等历史条目一字不动（承接 v18…v30）。
 
 **命令 / 产物**：仪器报 `artifacts/k5b3-instrument.md`（`--k5-b3-report`）；表 `artifacts/k5b3-table-{note4859,note-silent,nobind,index}.txt`；交付 wav `artifacts/k5b3-note4859-sweep.wav` + `k5b3-note-silent.wav` + `k5b3-cli-note.wav`；classic 证据 `artifacts/k5b1-b3-*.err`（对 `k5b1-b2-*.err`）；回归 `artifacts/k5b3-reg-*.txt` + 运行脚本 `artifacts/k5b3-reg.ps1`；主报告 `artifacts/k5b3-report.md`（含 **偏差表 v31**）。
+
+---
+
+## V121 · K5 B4：F3 外部编辑套件（`check-lyrics.ps1` 校验器 + `new-lyrics.ps1` 迁移 + 表模板）—— **K5 收官批**
+
+**依据**：`tasks/K5-歌词与音素接口.md` §7 表第四行（B4 = **G4 + F3 工具**）+ §12 裁K5（**R10 .ps1 工具 + BOM 纪律 V100**、**R5 保留文件名 `lyrics.txt`**、**R8 不做 mtime 热载入** ⇒ 冷载入）；设计轮 `artifacts/k5-design-proposal.md` §3.3-F3（**方案 A = 模板 + 冷载入 + 校验器**，已采纳）。基线 = HEAD **`ce8186b`**（B3 已入库）。
+
+**本批 = 纯工具批**：`engine/`、`plugin/`、`shared/`、`engine/OuLive.Synth`、`engine/OuLive.Render`、kernels、`docs/10/11/12`、`tasks/` **源码零 diff**（`git diff --stat HEAD` 全空；§边界）。三个新文件：`templates/lyrics-template.txt`、`scripts/check-lyrics.ps1`、`scripts/new-lyrics.ps1`（.ps1 均 **UTF-8 with BOM**）。
+
+### 步骤 1 · 三件套
+
+| 件 | 文件 | 作用 |
+|---|---|---|
+| **模板** | `templates/lyrics-template.txt`（UTF-8 **带 BOM**） | F1 全格式展示件：`#!oulive-table 1` 头 + `[meta]`（`voicebank` 示例）+ `[bind]`（**CC20 注释掉 / CC71 生效** + `note=48..59` 两例）+ `[table]` 8 行假名样例 + 每段 1–2 行"这是什么"注释教学行 |
+| **校验器** | `scripts/check-lyrics.ps1`（PS 5.1；**UTF-8 带 BOM**） | **只读**（失效安全 V66，从不写回用户表）；输入 = 表文件路径；输出 = 逐项诊断（**头版本有无 / 段名合法性 / 条目数 / 首末项 / 分列数 / 注释行统计**）+ 错误 **1 基行号**；**退出码 0=通过 / 1=有错**。语义 = `TableLoader.cs` 逐条移植（表头识别 / `SectionName` / 键值 / `StripInlineComment` / `[table]` 分列 / 全部 8 类错例） |
+| **迁移器** | `scripts/new-lyrics.ps1 -Path x.txt -FromEnv` | 把 `OULIVE_LYRICS`（**逗号/顿号** + 旧表 `\|`/换行 分隔）转成一份新格式表（R5 兼容语义：仍写 `lyrics.txt`，内容带表头）；已存在需 `-Force`（覆盖前自动备份 `.bak`）。**实现 < 30 行 ⇒ 未降级为"模板复制说明"**（§5 判"少改动"仍成立：纯新增、零侵入） |
+
+### 步骤 2 · 三方对照（12 例同源集：**校验器 vs 引擎 `TableLoader` vs 插件 `ParseModernTable`**）
+
+照 B1b 的 12 个表文件（`artifacts/k5b4-check.ps1` 跑校验器，逐项对 `artifacts/k5b1b-engine-rows.txt` 与 `artifacts/k5b1b-*.log`）：
+
+| 表文件 | 引擎（TableLoader） | 插件（ParseModernTable） | **校验器** | 判定 |
+|---|---|---|---|---|
+| `k5b1b-table.txt` | rows 8 `t01…t08` | rows 8 `t01…t08` | rows 8 `t01…t08`（exit 0） | ✅ |
+| `k5b1b-table9.txt` | rows 9 `t01…t09` | rows 9 `t01…t09` | rows 9 `t01…t09`（exit 0） | ✅ |
+| `k5b1-table.txt` | rows 8 `く…a ず` | rows 8 同 | rows 8 同（exit 0） | ✅ |
+| `k5b1-table-rev.txt` | rows 8 `a ず…く` | rows 8 同 | rows 8 同（exit 0） | ✅ |
+| `k5b1-table-bom.txt` | rows 8 `く…a ず` | rows 8 同 | rows 8 同（exit 0） | ✅ |
+| `k5b1-legacy.txt` | `NOT-MODERN`（legacy） | legacy 8 项 | **legacy 裸列表** 8 项（exit 0） | ✅ |
+| `k5b1-legacy-bom.txt` | `NOT-MODERN`（legacy） | legacy 8 项 | legacy 裸列表 8 项（exit 0） | ✅ |
+| `k5b1-bad-section.txt` | **ERROR 4** | **第 4 行** | **第 4 行**（exit 1）：未知段落 `[tablex]` | ✅ |
+| `k5b1-bad-kv.txt` | **ERROR 3** | **第 3 行** | **第 3 行**（exit 1）：`[bind]` 段应为 `键 = 值` | ✅ |
+| `k5b1-bad-version.txt` | **ERROR 1** | **第 1 行** | **第 1 行**（exit 1）：表头版本不支持 | ✅ |
+| `k5b1-bad-lyric.txt` | **ERROR 4** | **第 4 行** | **第 4 行**（exit 1）：歌词列（第一列）为空 | ✅ |
+| `k5b1-bad-mix.txt` | **ERROR 4** | **第 4 行** | **第 4 行**（exit 1）：段落名格式非法 | ✅ |
+
+> **`ALL-VERDICTS-MATCH = True`**（`artifacts/k5b4-parity3.txt`）；逐例校验器全文 `artifacts/k5b4-check-<tag>.txt`。**判据澄清（集成点 4.0，未见路线矛盾）**：派发列出"五类错例（**头位置错/段名未知/空表/分隔异常/条目为空**）"为**近似描述**；权威是 `TableLoader.cs`（任务书明示"双端语义以它为准"）。校验器按 **TableLoader 的全部 8 类错例**落地（上表 5 例覆盖其中 5 类），**"空表"（`[table]` 0 条）在 TableLoader 里不是错误**（缺省 = 默认「a」）⇒ 校验器报为**信息项**（"空表 [table] ⇒ 用默认「a」；不是错误"）、**不计退出码**。以权威为准，**未停**。
+
+### 步骤 3 · 退出码与只读实测
+
+| 输入 | 退出码 | 说明 |
+|---|---|---|
+| `templates/lyrics-template.txt`（新格式，8 项） | **0** | 模板自身通过校验（`[meta]`3/`[bind]`7/`[table]`8；列数集合 {3}） |
+| `artifacts/k5b1-bad-*.txt`（5 例） | **1** | 每例给 1 基行号 |
+| `artifacts/k5b1-legacy*.txt`（legacy） | **0** | 报"legacy 裸列表"，非新格式不判错 |
+| `new-lyrics.ps1 -FromEnv` 产物（`a あ、i い, u う\|e え` ⇒ 4 项） | **0** | 生成物**带 BOM**、被校验器判通过 |
+
+- **只读**：校验器**只** `File.ReadAllText`，无任何写操作；迁移器只写**显式 `-Path`**（且已存在需 `-Force`、覆盖前备份）——**失效安全 V66**。
+- **BOM 实测**：三个新文件读前三字节 = `EF BB BF`（`templates/lyrics-template.txt`、`scripts/check-lyrics.ps1`、`scripts/new-lyrics.ps1`）；`scripts/` 下现有 .ps1 全部带 BOM（V100 纪律）。
+
+### 步骤 4 · 构建 + 全量 K 锚重跑（照 B3 清单 + `assert`）
+
+| 锚 | 值 | 判定 |
+|---|---|---|
+| `dotnet build OpenUtauLive.slnx -c Release` | **0 错误**（11 既有警告） | ✅ |
+| ABI `verify-abi.ps1` | **25 项全部一致** | ✅ |
+| 跨语言 `cross-lang-check.ps1` | 端到端通过 | ✅ |
+| selftest classic / new(512) | 双「自检通过」、欠载块 **0** | ✅ |
+| K3b `--k3b-report` | **8/8 逐位**（`46d2981a…`/`2b9fd183…`/`696037ea…`/`70756b5d…`/`d009e813…`/`0648d8b0…`/`a2aeec58…`/`f600df3b…`）+ `0.0/0.0/0 bin` | ✅ |
+| K3 驱动 `--k3-driver-selftest` | 「阶段二自证判定：**三项全绿**」 | ✅ |
+| K4a N1/N2（合成源） | 再生 `k4a-instrument-report.md`（`5908EF06…`）== 记录件**逐字节** | ✅ |
+| K4a N1/N2（真实源） | 再生 `k4a-real-report.md`（`CA52E632…`）== 记录件**逐字节** | ✅ |
+| `--convert-stereo` 两臂 | `330CFC8D…`/`A8A2E679…` == `r11-live-mono-{classic,new}.wav`（**逐字节**） | ✅ |
+| `--assert-equal chunk,whole` / `--assert-reset` | `b2159cc80073…63fa` / `342fca4644d2a61b…3b7e39`（同记录值） | ✅ |
+| engine classic 锚 | `ecd3baeed3a0cc4d…f5301b` | ✅ |
+| `ou_live_clap_check.exe <clap> 2` | 「CLAP 壳通过」 | ✅ |
+| classic 零 diff（`k5b1-capture.ps1 -Tag b4`） | 7 组**歌词相关行对 B3 记录件一致**（运行噪声除外，D118） | ✅ |
+
+> 回归输出 `artifacts/k5b4-reg-*.txt` + 运行脚本 `artifacts/k5b4-reg.ps1`。
+> **如实登记（实时噪声）**：`--selftest`（new，`--realtime`）**首跑出现 1 个欠载块**（`k5b4-reg-selftest-new.txt` 初版为 `欠载块数 : 1 **异常**`）；**连跑 6 次均「自检通过 + 欠载 0」**（`artifacts/k5b4-st.ps1`），重跑整轮后记录件亦为 0 —— 属**实时线程调度抖动**（B4 **零引擎源码改动**，判据锚 = 逐位 sha / 文件相等）。
+
+### 构建指纹（`dotnet build OpenUtauLive.slnx -c Release`，0 错误）
+
+| 程序集 | 时间 | 大小 | sha256（前 16） | vs V120 |
+|---|---|---|---|---|
+| `OuLive.Engine.dll` | 14:38:33 | 124 416 B | `5BA4322C74AEFAF2` | 二进制刷新（**源码零 diff**；全解重建） |
+| `OuLive.Engine.exe` | 14:38:33 | 162 304 B | `9E7773FAE222B706` | 同上（apphost 重打包） |
+| `OuLive.SynthSpike.dll` | 14:38:33 | 450 560 B | `040611F3357FCEF4` | 同上 |
+| `OuLive.Synth.dll` | 14:38:26 | 38 400 B | `A2C7F35BC3855F0F` | 同上（源码零 diff） |
+| `OuLive.Render.dll` | 14:38:28 | 70 144 B | `9EF295109432D751` | 同上（源码零 diff） |
+| `OuLive.Protocol.dll` | 14:38:26 | 13 312 B | `4BABDA3F85752745` | 同上 |
+| `plugin/build/Release/ou_live_clap.clap` | — | 138 752 B | `94B3E52B…`（B1b 交付件） | **不变**（源码零 diff，未重编） |
+
+> **注（承接 V120）**：B4 **零源码改动**，但 `dotnet build` 全解重建 ⇒ `*.dll` 二进制时间戳/sha 刷新（`.NET` 重建非逐位确定，既有现象）；**全部 K 锚逐位 sha / 文件相等回归全绿** ⇒ 行为逐字节不变。`plugin/` 未重编（`.clap` 不变）。
+
+### 边界与白名单
+
+- **白名单**：`templates/` + `scripts/`（新 3 文件）+ `docs/04/07`（报告）。**白名单外零触碰**。
+- **引擎/插件源码零 diff 实测**（`git diff --stat HEAD -- engine plugin shared` 全空）；`docs/10/11/12` 零 diff；`tasks/K5-歌词与音素接口.md` 正文未动（状态行留给发布方）。
+- **第三方对照语义锁定**：校验器错误行号与双端解析器在 12 例上**全等**（步骤 2），锁定"**校验器 ≡ `TableLoader.cs` ≡ `ParseModernTable`**"的三方同口径（K5-B1b 双端一致遗产的延续）。
+
+### B5 ✓（只加）：偏差表 v31 → **v32**（D119–D120）
+
+**D119** **F3 外部编辑套件三件套落定（G4 冷载入 + R10）**：`templates/lyrics-template.txt`（F1 全格式展示件；UTF-8 **带 BOM**）+ `scripts/check-lyrics.ps1`（**只读**校验器：逐项诊断 + 1 基错误行号 + 退出码 0/1）+ `scripts/new-lyrics.ps1 -Path x.txt -FromEnv`（`OULIVE_LYRICS` 逗号/顿号/`|`/换行 → 新格式表；已存在需 `-Force` + 备份）。**载入语义 = 冷**（改文件 → 重启 FL 生效；**R8 不做 mtime 热载入**，G4 两态各自定义）。.ps1 一律 **UTF-8 with BOM**（V100）。
+**D120** **校验器与双端解析器三方对照语义锁定**：校验器按 `engine/OuLive.Engine/TableLoader.cs` **逐条移植**（表头识别 / `SectionName` / 键值 / 行内注释 / `[table]` 分列 / 全部 8 类错例），在 B1b **12 例同源集**上与引擎 `TableLoader` / 插件 `ParseModernTable` **逐行对齐**（`ALL-VERDICTS-MATCH = True`）⇒ **三方同口径**；派发"五类错例"的近似描述以 `TableLoader.cs` 权威为准（**集成点 4.0**：`[table]` 空表非错误，报信息项；未停）。
+> D117/D118 等历史条目一字不动（承接 v18…v31）。
+
+**命令 / 产物**：模板 `templates/lyrics-template.txt`；校验器 `scripts/check-lyrics.ps1`；迁移器 `scripts/new-lyrics.ps1`；三方对照 `artifacts/k5b4-parity3.txt`（+ 逐例 `artifacts/k5b4-check-<tag>.txt`，运行脚本 `artifacts/k5b4-check.ps1`）；退出码实测见步骤 3；回归 `artifacts/k5b4-reg-*.txt` + 运行脚本 `artifacts/k5b4-reg.ps1`；实时抖动复核 `artifacts/k5b4-st.ps1`；classic 证据 `artifacts/k5b1-b4-*.err`（对 `k5b1-b3-*.err`）；主报告 `artifacts/k5b4-report.md`（含 **偏差表 v32**）。
