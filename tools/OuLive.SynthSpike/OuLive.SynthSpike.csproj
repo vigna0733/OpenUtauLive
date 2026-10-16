@@ -17,6 +17,9 @@
     <!-- K3 §12 裁K3 · P1(b)：合成核/调制器/过渡已**晋升**到 OuLive.Synth（本仪器改为项目引用，
          不再自带一份实现 ⇒ 禁止复制两份）。 -->
     <ProjectReference Include="..\..\engine\OuLive.Synth\OuLive.Synth.csproj" />
+    <!-- K3b：微型宿主（节奏检查器）以**真引擎进程**为被测对象，经共享内存驱动（SPSC 契约不变）＝>
+         只读复用协议层（shared/OuLive.Protocol 零改动）。 -->
+    <ProjectReference Include="..\..\shared\OuLive.Protocol\OuLive.Protocol.csproj" />
   </ItemGroup>
 
 </Project>

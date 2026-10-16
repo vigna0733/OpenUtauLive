@@ -3248,3 +3248,143 @@ dotnet run --project engine\OuLive.Engine -c Release --no-build -- --render-rang
 **命令 / 产物**：场景日志 `artifacts/k4b-sc1-default.txt` / `k4b-sc2-classic.txt` / `k4b-sc-unknown.txt`；
 R1-c `artifacts/k4b-head-classic.*`（基线）+ `k4b-r1c-classic.*`；R2-new `k4b-r2-new-{off,d4}.*`；
 回归 `artifacts/k4b-reg-{abi,crosslang,selftest-classic,selftest-new}.txt`。
+
+---
+
+## V110 · K3b 实时连音（引擎逐键路径接入 K2 特征域 morph：增量 `BeginNote` + prev 尾帧登记 + 触发资格）
+
+**依据**：`tasks/K3b-实时连音.md`（K3 §12 裁K3 **P5** 把实时连音自 K3 剥离；所有者 L10 现场反馈"没衔接感"为触发事件）。
+报告 `artifacts/k3-compare.md`（K3 侧）与 **`artifacts/k3b-compare.md`（本轮全文）**；原始输出 `artifacts/k3b-{b1,b3,b4}.txt`、`artifacts/k3b-reg-{abi,crosslang}.txt`。
+基线 = HEAD **`bc63f4e`**（K4 通关：缺省 `OULIVE_SYNTHK` = new）；对照 = `git worktree` @ `bc63f4e`（`%TEMP%\opencode\k3b-base`）。
+
+**实现（三处，全部白名单内）**：
+- `engine/OuLive.Synth/Transition.cs`（只增）：`PrevTail`（过去帧的常量登记）、`WindowFramesFor`（窗长唯一式）、
+  `MorphPlan`/`Plan`/`ComposeFrame`（逐帧 morph 算术**唯一实现**）、`BeginNote`（增量 Builder，**内部直接调用离线 `Morph`**）；
+  `Morph` 内层重排为调用 `ComposeFrame` ⇒ `BuildChain`/`Morph`/`BeginNote`/**引擎 `NoteRenderer.FrameAt`** 四处共用同一段算术。
+- `engine/OuLive.Render/NoteRenderer.cs`（K3 new 态成员区）：`RawFrameAt`（尾帧登记源，不过调制器）、`NominalF0OfNote`、
+  `AttachContinuation(PrevTail, OtoTransFields, Transition)`、`FrameWithContinuation`（仪器口）；`FrameAt` 对 `frameIndex < W` 返回 morph 帧。
+- `engine/OuLive.Engine/EngineHost.cs`：`TryAttachContinuation` = **任务书 §3 规则 1 的五个决定点**
+  （上一 voice 未被失格 / 无复位置位 / `|Δ| ≤ OULIVE_LEGATO_SEMITONES`(默认 12) / prev 仍发声或释前 / `b ≥ W` 且 `b` 钳到**已渲染帧数**（causal））；
+  `NoContinuation`（偷声/panic/已接过一次）、`_continuationBlocked`（keyswitch/panic/locate）；只在**渲染线程快路径**尝试（不加锁，沿用快照迭代）。
+
+**构建指纹**：`OuLive.Synth.dll 07:57:31 35 840 B sha256:0c55531d8b816a87`｜`OuLive.Render.dll 08:46:11 69 632 B 0c360fbe4000bcc5`｜
+`OuLive.Engine.dll 08:46:12 108 544 B a7514771cde446c0`｜`OuLive.SynthSpike.dll 08:46:11 382 464 B 1b5d8edf0fe6a0f9`。
+配方日志：`[engine] 实时连音=开（K3b…）｜窗≤80 ms（8 帧，用 oto overlap）｜…｜关闭键 OULIVE_LEGATO=0`。
+
+**B1 ✓（增量 == 离线逐位）**：`--k3b-report`（`artifacts/k3b-b1.txt`）8/8 场景（2/4 音符、同音/跨音、`--overlap-ms 40`/`--cons-stretch 2`/`--glide 120`/mod off·d4/44.1k·48k）
+`BuildChain` 与"逐音符 `BeginNote` 拼链"渲染 **sha256 全等 + 逐帧 F0/Ap/sp 差异全 0**。
+**B1b ✓（引擎侧接续帧 == 离线 morph 帧）**：`FrameWithContinuation(0..5)` vs `BuildChain` 的 morph 窗帧 ⇒ **F0 0.0E+000 / Ap 0.0E+000 / sp 0 bin**（W=6）。
+
+**B2 ✓（单音符锚）**：离线两臂与 K3/K4 交接锚**逐位相等** —— mod off `b2159cc8…63fa`、mod d4 `17e20a08…df26`（尖峰侧同命令复跑亦全等）；
+实时单音符（微型宿主）引擎日志 `退化(tone=60)：无上一 voice（第一个音符 ⇒ B2 锚路径）`、`接续=0` ⇒ **接续不可达**。
+（口径登记 **D87**：实时落点受调度影响，"实时逐位"不可判定；K3 §4.1(b) 已有同类登记。）
+
+**B3 ❌（判据异议 B3-D1，停在报告）**：任务书的 K2 相对门（morph 窗谱步进 ≤ 断奏同位置 ×0.5）在**实时混合音频**上不成立，
+实测比值 mean/median **0.73–1.79×**（syn2/syn4/real2/real4，块长 1024 paced，`artifacts/k3b-b3.txt`）。
+机理三条：① 因果约束下**不能撤销**前音已唱出的尾巴 ⇒ 过渡段是"前音 voice + morph 帧"的**不相干功率叠加**（实测窗内 RMS **+0.2…+2.4 dB**）；
+② 窗长受 oto `overlap` 限制（合成源 W=6 帧、真实源 **W=2 帧**）< R-31 分析窗（2048 样本 ≈ 4.6 帧）；③ 断奏基线自身含前音释前段。
+替代证据："边界首帧步进"（b−1→b）在 syn2 **0.411×**、real4 **0.429× / 0.190×**（≤0.5 ✓）。**三选一替代门待发布方裁定**。
+
+**B4 ✓（实时契约）**：微型宿主（真引擎进程 + 共享内存 SPSC，块长 512/1024/4096，paced）：**全块长 0 欠载 / 0 边界跳变 / 接续=1**（默认前瞻与 `OULIVE_LOOKAHEAD_MS=30` 各一遍，`artifacts/k3b-b4.txt`）。
+退化路线**全部安全退化**（0 欠载、有声音）：快速重触发 `边界帧 b=2 < W=6`｜`音高距离 20 > 12`｜CC123→Panic `已置位（断链）`｜locate 同｜keyswitch 同。
+偷声行（17 同刻 note_on）为**载荷场景**：K3b 欠载 2–5 vs **HEAD 1–13**（不劣于 HEAD），峰值 2.5–3.3 为 16–17 路求和的算术必然 ⇒ 该行不作 0 欠载门（**D89**，登记风险 **K3b-R5**）。
+classic 分支同一仪器：`接续=0` ✅。
+
+**B5 ✓（只加）**：偏差表 **v20 → v21**（D85–D91，摘要见 `artifacts/k3b-compare.md` §8）：D85 增量签名（`PrevTail` 补总帧数/标称 f0）｜D86 算术唯一化｜D87 实时逐位不可判定｜D88 B3 判据异议｜D89 叠加抬升（K3b-R5）｜D90 new 态 stats 只读追加（classic 逐字节不变）｜D91 三个 `OULIVE_LEGATO*` 开关（默认开、`=0` 关）。
+
+**B6（所有者终裁）**：`artifacts/k3bab-*`（8 个：合成/重音テト単独音 × 2/4 音符 × 断奏/连音）＋ `artifacts/k3bab-audio.md`；断奏 `接续=0`、连音 `接续=音符数−1`，全部 0 欠载。
+
+**回归（classic 零变化 + 四连）**：
+- **classic 离线逐位**：`ecd3baeed3a0cc4dfa92a586650cc5ed…` == HEAD == K3/V109 R1-c 锚 ✅；
+- classic `--selftest` 峰值 0.2804 / 欠载 0 ✅；new `--selftest --realtime` 512/1024/4096 峰值 0.1377 / 欠载 **0×3** ✅；
+- `verify-abi` **25 项全过** ✅；`cross-lang-check` 通过 ✅；`dotnet build` 0 错误（11 条既有警告未增）；
+- K0–K2 仪器重跑（HEAD 工作树 vs 本轮）：单音 off/d0.6/d4 `b2159cc8…`/`1de29ce4…`/`17e20a08…`、legato off/d4 `5c62fc07…`/`ef95fffb…`、glide/ov40/cons2/复合、`--assert-equal/reset`、`--k1c-continuity`（p99 比 0.9264）、`--k3-driver-selftest`、pulse `aa95c843…` ⇒ **全部逐位/逐结论相同**；
+- 红线：`git diff HEAD -- shared/ plugin/ docs/10 docs/11` **空**；`StreamingNoteRenderer.cs` **零 diff**；`NoteRenderer.cs` 的删除行**全部**在 K3 new 态成员区。
+
+**命令 / 产物**：`dotnet run --project tools\OuLive.SynthSpike -c Release --no-build -- --voicebank testdata\synth-voicebank --lyric a --synth harmonic --k3b-report`（B1/B1b）；
+`--k3b-live --k3b-live-paced --k3b-live-notes "60:0:500,67:500:500" --k3b-live-block 1024 --k3b-live-legato {on,off}`（B3/B4/B6）；`--k3b-step "wav,from,to" "wav,from,to"`（B3 对照）。
+
+---
+
+## V111 · K3bx 诊断 + 试听梯子（T1 morph 窗放宽 / T2 prev-tail 释音整形；**不改默认、不改判据、不改门值**）
+
+**依据**：`tasks/K3b-实时连音.md` **§10**（B6 未过："legato 与 staccato 几乎一样；听不出响度突起" ⇒ 转诊断轮"先量测、先试听、后选方案"）。
+本轮**只产出诊断与三选一试听梯子**，供所有者在"T1 / T2 / T1×T2"里做有依据的选择：**不落默认、不改判据、不改门值、不动 `Modulator.cs`/两核/`Dsp.cs`**。
+报告 `artifacts/k3bx-diagnosis.md`（T3）、**`artifacts/k3bx-ladder.md`（四档数字 + 命令 + 听感预期）**；原始输出 `artifacts/k3bx\*`。
+基线 = HEAD **`bc63f4e`** 工作树（K3b 首轮已并入）。
+
+**T3 诊断（病灶显形，`k3bx-diagnosis.md`）**：现状（T0）连音 vs 断奏，`--spectra` **LSD = 0.34…1.02 dB**、**f0 平均偏差 = 1…3 音分**、逐帧 RMS 包络相关 **0.993…0.999**（`--notes` 全部"重新起音 0"）；真实源（oto `overlap`≈20 ms ⇒ **W=2 帧**）两臂在边界前后 ~2–4 帧内**逐位相同**。
+⇒ **病灶 = 实时 morph 形态深度不足**（W 太短 + f0 滑音近乎垂直 + prev 尾巴未让位），与 §10 四条候因逐条对应。
+
+**实现（白名单内，**只增参数 + 读参数接线**；默认 0 = 关 ⇒ 默认行为逐位不变）**：
+- `engine/OuLive.Synth/Transition.cs`：`TransConfig.WindowFloorMs`（默认 0）；`WindowFrames` 取 `max(oto overlap, 该值)` —— **morph 数学零改动**（`Plan`/`ComposeFrame`/`BeginNote`/`BuildChain` 未触碰）。
+- `engine/OuLive.Engine/EngineHost.cs`：读 `OULIVE_LEGATO_MOV_WINDOW_MS`（T1 窗下限）与 `OULIVE_LEGATO_LONG_RELEASE_MS`（T2）；`Voice.ReleaseSamplesOverride`/`ReleaseConvex`（默认 0/false）；`CommitStep` 释放行参数化（默认走 `_releaseSamples` 线性 ⇒ 与 HEAD 逐位相同，classic 锚为证）；`TryAttachContinuation` 成功后把被接续的 prev voice 释音放宽（仅接续场景）。
+- `tools/OuLive.SynthSpike`：`--k3b-live-mov-window-ms` / `--k3b-live-long-release-ms`（透传环境变量）；`--k3b-step` **只增**逐帧 f0 / RMS 与"边界 f0 台阶"打印。
+
+**构建指纹**：`OuLive.Synth.dll 09:32:07 35 840 B d90a715a31568cd1`｜`OuLive.Render.dll 09:32:08 69 632 B 0c360fbe4000bcc5`｜
+`OuLive.Engine.dll 09:32:10 109 568 B dda3738656fecd2f`｜`OuLive.SynthSpike.dll 09:32:10 386 048 B 85cb2e26518b8156`。
+
+**四档数字（`k3bx-ladder.md` §3 表 A · 确定性）**：`W`（合成/真实）= T0 **6/2**、T1 **8/8**、T2-160/240 **6/2**、T1×T2 **8/8** 帧；f0 滑音斜率（60→67 = 700 音分）= T0 **116.7 / 350.0** 音分/帧，T1 **87.5 / 87.5** 音分/帧（**真实源降到 1/4**）；prev 释音 = 83 ms 线性 → 160/240 ms 凸形（仅接续场景）。
+
+**实时契约（40 运行 = 5 档 × 2 臂 × 4 场景）**：**欠载 0 / 边界跳变 0 / 接续 = 音符数−1**（`k3bx-ladder.md` §4）；OOM 未发生（W=8 ⇒ 32 KB/接续）。
+**B4 边界矩阵在 T1 档复跑**（`artifacts/k3bxt1-b4.txt`）：块长 512/1024/4096 × 前瞻 0/30 **全 0 欠载**；退化路线（快速重触发 `b=2<W=8` / 音高 `20>12` / CC123 / locate / keyswitch）照规则安全退化；classic 支 `接续=0`。偷声载荷行方差（T1 18/49/76 vs T0 10/37/75，非门，**D96**）。
+
+**噪声底（判档纪律，`k3bx-ladder.md` §7）**：同配置断奏臂跨运行 `--spectra` LSD **0–1.1 dB** ⇒ 跨运行谱差**不能**单独判档；真实源断奏臂可复现到 **0.00 dB**，而其 legato 臂 T0→T1/T2-240 差 **1.0–1.16 dB**（> 噪声底 ⇒ T1/T2 确有可量测改变）；判档依据 = **确定性参数（表 A）+ 所有者听感**。
+**B3 相对门（≤0.5×）在实时链路任何档任何场景仍不成立**（表 C）—— 与 V110 的 B3-D1 同结，替代门仍待发布方裁定。
+
+**回归（默认逐位不变 + 红线）**：K0–K2 尖峰锚 `b2159cc8…63fa`/`1de29ce4…c628`/`17e20a08…df26`、legato off/d4 `5c62fc07…1748`/`ef95fffb…c852`、pulse `aa95c843…7918` ✅；
+**B1 `--k3b-report` 8/8 逐位（W=6 未变）+ B1b 0.0/0.0/0 bin** ✅；engine classic 离线锚 `ecd3baeed3a0cc4dfa92a586650cc5ed8e9f8e4458b22133bb6e64fc59f5301b` ✅（== HEAD == V109 R1-c）；
+engine `--selftest`（classic 0.2804 / new-realtime 512·1024·4096 0.1377、欠载 0×3）✅；`verify-abi` 25 项 ✅；`cross-lang-check` ✅；build 0 错误 0 警告。
+红线：`git diff HEAD -- shared/ plugin/ docs/10 docs/11` **空**；`Modulator.cs`/两核/`Dsp.cs` **零 diff**。
+
+**B5 ✓（只加）**：偏差表 **v21 → v22（D92–D96）**：
+**D92** T1 试听档（`TransConfig.WindowFloorMs` + `OULIVE_LEGATO_MOV_WINDOW_MS`：窗 = `max(oto overlap, 参数)`；默认 0 = 关；属"窗长读参数"接线，morph 数学零改动）｜
+**D93** T2 试听档（`Voice.ReleaseSamplesOverride`/`ReleaseConvex` + `OULIVE_LEGATO_LONG_RELEASE_MS`：仅接续 prev voice 的 160/240 ms 凸形释放；默认 0/false ⇒ `CommitStep` 逐位不变）｜
+**D94** `--k3b-step` 仪器**只增**逐帧 f0/RMS 与边界 f0 台阶（只读、不改判据）｜
+**D95** 梯子口径与**噪声底**（试听档不改默认；实时跨运行谱差 0–1.1 dB 不可单独判档；真实源断奏臂 0.00 dB 可复现）｜
+**D96** 偷声载荷场景本轮方差 > 首轮，仍不作 0 欠载门（承接 D89/B4-D1）。
+
+**命令 / 产物**：梯子批量 `artifacts\k3bx\run-ladder.ps1`（40 运行）；`--k3b-live-mov-window-ms 80` / `--k3b-live-long-release-ms {160,240}`（legato 臂）；
+B4-T1 `artifacts\k3bx\run-b4t1.ps1`；窗内量 `--k3b-step`（`artifacts\k3bx\step-*.txt`）；离线深度 `--k2-ab --art-prefix k3box*` + `--spectra`；
+产物 `artifacts\k3bxt0/t1/t2-160/t2-240/t12-240-{syn2,syn4,real2,real4}-{staccato,legato}.wav`（40 个，**只新增**）+ `artifacts\k3bx-diagnosis.md` + `artifacts\k3bx-ladder.md`。
+
+---
+
+## V112 · K3b-3 参数定案（所有者 **T12-160** 终裁 → 引擎缺省：morph 窗地板 80 ms / prev-tail 长释出 160 ms 凸形）
+
+**依据**：`tasks/K3b-实时连音.md` §10、`docs/04` **V111**（三选一试听梯子）；**所有者终裁（2026-10-16）**："**选 T12-160**：衔接感 = 相当（保 T12-240 的量），交叠感几乎没了（比 240 优）"。
+本轮把 T12-160 的两个值**固化为引擎缺省**（CLI/env 仍可覆盖）；**不改 morph 数学、不改判据、不改门值、不动 `Modulator.cs`/两核/`Dsp.cs`**。报告 `artifacts/k3b3-report.md`；原始输出 `artifacts\k3b3\*`。基线 = HEAD **`bc63f4e`** 工作树（K3b + K3bx 已在树）。
+
+**参数固化（三个值；classic 态无此概念）**：
+- **morph 窗地板 = 80 ms（8 帧）**：`TransConfig.WindowFloorMs` 缺省 **0 → 80**（`engine/OuLive.Synth/Transition.cs`），窗 = `max(oto overlap, 80 ms)`（上限仍钳 80 ms）；引擎侧 `EngineHost` 读 `OULIVE_LEGATO_MOV_WINDOW_MS`（别名 `OULIVE_MOV_WINDOW_MS`，缺省 80；显式 `=0` 关回 oto 原值）。
+- **prev-tail 长释出 = 160 ms 凸形**：`EngineHost` 长释出缺省 **0 → 160**（`OULIVE_LEGATO_LONG_RELEASE_MS`，别名 `OULIVE_LONG_RELEASE_MS`；显式 `=0` 关回 83 ms 线性）；**只对被接续的 prev voice** 生效。
+- **`OULIVE_LEGATO` 缺省 = 1（开）**（V110 已定，本轮不变）。
+- **env 覆盖仍生效、手动值优先**（任务书 §1）。
+
+**"缺省值变化只影响 legato 接续段"的落实**：离线仪器（SynthSpike `Harness.Config`、`ReportK2` 的 K2-C1 隔离探针、引擎离线 `--render-range --legato`）**显式钉 `WindowFloorMs = 0`** ⇒ K2/K3 的**离线锚逐位不变**（B1/B2/legato 锚/classic 锚全等，见下）。
+
+**构建指纹**：`OuLive.Synth.dll 10:34:19 35 840 B 5144125d93ae3819`｜`OuLive.Render.dll 09:32:08 69 632 B 0c360fbe4000bcc5`（**未变**）｜`OuLive.Engine.dll 10:34:24 110 080 B db601aa565aa376a`｜`OuLive.SynthSpike.dll 10:48:01 386 048 B 6f56750a5eb1c125`。
+
+**配方日志（定案值打印；要求 2）**：
+- 启动（new 态）：`[engine] 实时连音=开（K3b：相邻音符特征域 morph）｜**参数已定案（所有者 T12-160 终裁）**｜morph 窗 = max(oto overlap, 80 ms = 8 帧)（缺省）｜prev-tail 长释出 = 160 ms 凸形（缺省，仅接续场景）｜…`
+- 每次接续：`[engine][legato] 接续 tone=60→67（Δ=7 半音）｜窗 = max(oto overlap, 80 ms = 8 帧) ⇒ 本接续 W=8 帧（边界帧 b=…/…，尾帧已登记 32 KB）｜prev-tail 长释出 = 160 ms 凸形（已定案 · 所有者 T12-160 终裁）`
+
+**验收（全跑）**：
+- **B4 矩阵（缺省路径；不传任何 `--k3b-live-mov-window-ms`/`--k3b-live-long-release-ms`）** ✅：块长 512/1024/4096 × 前瞻 0/30 ⇒ **6 组全 0 欠载 / 0 边界跳变 / 接续=1**（`artifacts\k3b3\b4-default.txt`，脚本 `artifacts\k3b3\run-b4-default.ps1`）。退化路线照规则安全（快速重触发 `尾帧不足（b=2 < W=8）` / 音高 `20>12` / CC123 / locate / keyswitch）；classic 支 `接续=0`。
+- **B2 单音符锚不变** ✅：`b2159cc80073faff…63fa`（off）/ `1de29ce4d253b351…c628`（d0.6）/ `17e20a084896ab05…df26`（d4）——与 K3/K4、V110/V111 **逐位相同**。
+- **classic 锚不变** ✅：引擎离线 classic 样本字节 `ecd3baeed3a0cc4dfa92a586650cc5ed8e9f8e4458b22133bb6e64fc59f5301b`（== HEAD == V109 R1-c）。
+- **B1 增量 == 离线（`--k3b-report`）不变** ✅：**8/8 逐位相等**，首 morph 窗 **W=6 未变**（shas `46d2981a…`/`2b9fd183…`/`696037ea…`/`70756b5d…`/`d009e813…`/`0648d8b0…`/`a2aeec58…`/`f600df3b…` 与 K3b/V111 同）；**B1b** 引擎接续帧 == 离线 morph 帧 **0.0/0.0/0 bin**（`artifacts\k3b3\b1-report.txt`）。
+- **K2 legato 锚亦不变** ✅：legato off `5c62fc07312ae52e…1748`、d4 `ef95fffb0927ad86…c852`；pulse `aa95c843916fd4b9…7918`；`--assert-equal`/`--assert-reset` 逐位 ✓。
+- **回归四连** ✅：`dotnet build` 0 错误；`verify-abi` **25 项全过**；engine `--selftest`（classic 峰值 0.2725 欠载 0；new realtime 512/1024/4096 峰值 0.1377 欠载 **0×3**）；`cross-lang-check` 通过。
+- **红线**：`git diff HEAD -- shared/ plugin/ docs/10 docs/11` **空**；`Modulator.cs`/两核/`Dsp.cs` **零 diff**。
+
+**FL 部署刷新**：`artifacts/fl-deploy/` 用**本构建输出**整体刷新（Engine.dll `DB601AA5…`/Synth.dll `5144125D…`/Render.dll `0C360FBE…` 等 8 个 .NET 产物 + clap `0195E5BE…` 未变；时间戳/sha 表见 `artifacts\k3b3-report.md` §5）——所有者下一步只需复制到 CLAP 目录。
+
+**B5 ✓（只加）**：偏差表 **v22 → v23（D97–D99）**（摘要见 `artifacts\k3b3-report.md` §6）：
+**D97** 所有者 T12-160 定案 → 引擎缺省固化（`TransConfig.WindowFloorMs` 缺省 0→80；`EngineHost` 长释出缺省 0→160 凸形；`OULIVE_LEGATO` 缺省 1 沿用）｜
+**D98** "缺省值变化只影响 legato 接续段"的落实：离线仪器（`Harness.Config`/`ReportK2` 探针/引擎离线 `--legato`）显式钉 `WindowFloorMs=0` ⇒ K2/K3 离线锚逐位不变｜
+**D99** env 覆盖语义（主名 `OULIVE_LEGATO_*` → 短别名 `OULIVE_*`；显式 `=0` = 关闭该档；手动值优先于缺省）；**D76–D78 已在 v19 保留、一字不动**（承接 v19/v20/v21/v22）。
+> **编号澄清（如实登记）**：`tasks` 派发文本把本轮记作 `V111 / v22 / D92`；因**试听梯子轮已占用 V111 与 v22（D92–D96）**（在同工作树内、已入库前的记录），本轮按"**偏差表只加不改**"顺延为 **V112 / v23（D97–D99）**，历史条目一字不动。
+
+**命令 / 产物**：B4 缺省矩阵 `powershell -File artifacts\k3b3\run-b4-default.ps1`；B1 `dotnet run --project tools\OuLive.SynthSpike -c Release --no-build -- --voicebank testdata\synth-voicebank --lyric a --synth harmonic --k3b-report`；B2/legato/pulse 命令见 `artifacts\k3b3-report.md` §4；classic 锚 `--render-range … --note 55:200:1500`。
+产物 `artifacts\k3b3\{b1-report,classic-anchor,reg-abi,reg-crosslang,reg-selftest-*,b4-default,b4-*.txt,recipe-and-trace.txt}` + `artifacts\k3b3-report.md`。

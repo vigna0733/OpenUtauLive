@@ -758,6 +758,20 @@ public sealed class NoteRenderer {
     float[] _nfSpF = [];
     readonly PFrame _nfFrame = new();
 
+    // ---- K3b：接续 morph（实时连音的唯一落地点；classic 分支不可见）
+    Transition? _contTrans;
+    Transition.MorphPlan? _contPlan;
+    float[] _contSp = [];          // W × spSize（上一 voice 尾帧的 sp，常量登记）
+    double[] _contAp = [];         // W（上一 voice 尾帧的标量 ap）
+    double[] _contTailF0 = [];     // W（上一 voice 尾帧的 f0，推断标称 f0 用）
+    double[] _ctF0 = [], _ctSpD = [], _ctApD = [];
+    float[] _ctSpF = [];
+
+    /// <summary>是否已挂接续（= 本音符首 W 帧是 morph 窗）。</summary>
+    public bool HasContinuation => _contPlan != null;
+    /// <summary>接续 morph 窗长（帧）；未挂接 = 0。</summary>
+    public int ContinuationFrames => _contPlan?.W ?? 0;
+
     /// <summary>是否已挂载新合成核（= new 态）。</summary>
     public bool HasSynthKernel => _synthKern != null;
 
@@ -794,6 +808,115 @@ public sealed class NoteRenderer {
         _nfF0 = new double[1];
         _nfG = new double[1]; _nfT = new double[1]; _nfBr = new double[1]; _nfV = new double[1];
         _nfSpD = new double[spSize]; _nfApD = new double[spSize]; _nfSpF = new float[spSize];
+        _ctF0 = new double[1];
+        _ctSpD = new double[spSize]; _ctApD = new double[spSize]; _ctSpF = new float[spSize];
+    }
+
+    /// <summary>
+    /// 把**原始**特征帧（<paramref name="frameIndex"/>）写进调用方缓冲，并给出能量加权 ap
+    /// （口径与 <see cref="BuildAllFrames"/> / SynthSpike <c>SourceWindow.Build</c> 逐字相同）。
+    /// 与 <see cref="FrameAt"/> 的唯一区别：**不过调制器、不接续**（供 K3b 尾帧登记与接续头帧用）。
+    /// </summary>
+    void FillRawInto(int frameIndex, double[] f0Buf, double[] spDBuf, double[] apDBuf, float[] spFBuf, out double ap) {
+        int spSize = _cfg.SpSize;
+        BuildWindow(frameIndex, 1, f0Buf, spDBuf, apDBuf, _nfG, _nfT, _nfBr, _nfV);
+        double apNum = 0, apDen = 0;
+        for (int b = 1; b < spSize; b++) {
+            double spv = spDBuf[b];
+            if (!double.IsFinite(spv) || spv <= 0) continue;
+            double apv = apDBuf[b];
+            if (!double.IsFinite(apv) || apv < 0) apv = 0;
+            apNum += apv * spv;
+            apDen += spv;
+            spFBuf[b] = (float)spv;
+        }
+        spFBuf[0] = (float)spDBuf[0];
+        ap = apDen > 0 ? Math.Clamp(apNum / apDen, 0.0, 0.99) : 0.0;
+    }
+
+    /// <summary>
+    /// 绝对输出帧 <paramref name="frameIndex"/> 的**原始**特征帧（**不过调制器、不含接续 morph**）。
+    /// K3b 用它抽取"上一 voice 的尾帧特征"。**返回本类共享实例**（热路径零分配）⇒ 调用方必须立即拷贝。
+    /// </summary>
+    public PFrame RawFrameAt(int frameIndex) {
+        EnsureFrameBuffers();
+        int f = Math.Clamp(frameIndex, 0, Math.Max(0, Frames - 1));
+        FillRawInto(f, _nfF0, _nfSpD, _nfApD, _nfSpF, out double ap);
+        _nfFrame.F0 = _nfF0[0];
+        _nfFrame.Ap = ap;
+        _nfFrame.FrameIndex = frameIndex;
+        _nfFrame.Sp = new ReadOnlyMemory<float>(_nfSpF);
+        return _nfFrame;
+    }
+
+    /// <summary>本音符**标称 f0**（首个浊音输出帧的 f0；与 <c>Transition.NominalF0</c> 同口径）。</summary>
+    public double NominalF0OfNote() {        for (int i = 0; i < Frames; i++) {
+            double f = F0At(i);
+            if (f > 0) return f;
+        }
+        return 0;
+    }
+
+    /// <summary>
+    /// **K3b 接续挂接**（实时连音）：把上一 voice 的尾帧登记为**常量**，并预算本音符首 W 帧的 morph 计划
+    /// （<see cref="Transition.Plan"/> + <see cref="Transition.ComposeFrame"/> —— 与离线 <c>Transition.Morph</c>
+    /// **同一段算术**）。之后 <see cref="FrameAt(int)"/> 对 `frameIndex &lt; W` 返回 morph 帧。
+    /// 只在 new 态、且调用方已过**触发资格**门时调用（EngineHost）。
+    /// </summary>
+    public bool AttachContinuation(Transition.PrevTail tail, OtoTransFields nextOto, Transition trans) {
+        if (tail == null || tail.Frames.Length == 0 || trans == null) return false;
+        EnsureFrameBuffers();
+        _contTrans = trans;
+        int prevTotal = tail.TotalFrames > 0 ? tail.TotalFrames : tail.Frames.Length;
+        int w = trans.WindowFramesFor(nextOto, prevTotal, Frames);
+        w = Math.Max(1, Math.Min(w, Math.Min(tail.Frames.Length, Frames)));
+        int spSize = _cfg.SpSize;
+        int from = tail.Frames.Length - w;
+        _contSp = new float[(long)w * spSize];
+        _contAp = new double[w];
+        _contTailF0 = new double[w];
+        for (int j = 0; j < w; j++) {
+            var f = tail.Frames[from + j];
+            var sp = f.Sp.Span;
+            long off = (long)j * spSize;
+            int n = Math.Min(spSize, sp.Length);
+            for (int b = 0; b < n; b++) _contSp[off + b] = sp[b];
+            for (int b = n; b < spSize; b++) _contSp[off + b] = 0f;
+            _contAp[j] = f.Ap;
+            _contTailF0[j] = f.F0;
+        }
+        double f0Prev = tail.NominalF0 > 0 ? tail.NominalF0 : FirstVoiced(_contTailF0, w);
+        _contPlan = trans.Plan(w, f0Prev, NominalF0OfNote(), nextOto, Frames);
+        return true;
+    }
+
+    static double FirstVoiced(double[] f0s, int count) {
+        for (int i = 0; i < count; i++) if (f0s[i] > 0) return f0s[i];
+        return 0;
+    }
+
+    /// <summary>
+    /// **K3b 仪器口**：取本音符第 <paramref name="frameIndex"/> 帧（**含接续 morph**、含调制器）。
+    /// 供"实时接续帧 == 离线 K2 morph 帧"的逐位对照（B1b）。返回本类共享实例 ⇒ 调用方立即拷贝。
+    /// </summary>
+    public PFrame FrameWithContinuation(int frameIndex) => FrameAt(frameIndex);
+
+    /// <summary>接续 morph 帧（<c>frameIndex &lt; W</c>）：<see cref="Transition.ComposeFrame"/> 的薄封装。</summary>
+    void FillContinuationFrame(int frameIndex) {
+        int spSize = _cfg.SpSize;
+        var plan = _contPlan!;
+        int ni = Math.Clamp(plan.Head[frameIndex], 0, Math.Max(0, Frames - 1));
+        FillRawInto(ni, _ctF0, _ctSpD, _ctApD, _ctSpF, out double nextAp);
+        long toff = (long)frameIndex * spSize;
+        Transition.ComposeFrame(plan, frameIndex,
+            new ReadOnlySpan<float>(_contSp, (int)toff, spSize), _contAp[frameIndex],
+            new ReadOnlySpan<float>(_ctSpF), nextAp,
+            _contTrans!.Config.GlideCents, _contTrans.Config.GlideCycles,
+            new Span<float>(_nfSpF), out double f0, out double ap);
+        _nfFrame.F0 = f0;
+        _nfFrame.Ap = Math.Clamp(ap, 0.0, _contTrans.Config.ApCeiling);
+        _nfFrame.FrameIndex = frameIndex;
+        _nfFrame.Sp = new ReadOnlyMemory<float>(_nfSpF);
     }
 
     /// <summary>
@@ -801,27 +924,20 @@ public sealed class NoteRenderer {
     /// **特征来源与 classic 完全同一处**：<see cref="BuildWindow"/>（本类私有）——
     /// 所以"引擎 new 态输出 == SynthSpike 同配置输出"的前提（同一份帧）由构造保证。
     /// ap 的归约口径与 <c>SourceWindow</c> 逐字相同（能量加权均值 ap_f = Σ ap_b·sp_b / Σ sp_b）。
+    /// **K3b**：`frameIndex &lt; W` 且已挂接续时，本帧是 morph 窗帧（同一段 ComposeFrame 算术）。
     /// </summary>
     PFrame FrameAt(int frameIndex) {
         EnsureFrameBuffers();
-        int spSize = _cfg.SpSize;
-        int f = Math.Clamp(frameIndex, 0, Math.Max(0, Frames - 1));
-        BuildWindow(f, 1, _nfF0, _nfSpD, _nfApD, _nfG, _nfT, _nfBr, _nfV);
-        double apNum = 0, apDen = 0;
-        for (int b = 1; b < spSize; b++) {
-            double spv = _nfSpD[b];
-            if (!double.IsFinite(spv) || spv <= 0) continue;
-            double apv = _nfApD[b];
-            if (!double.IsFinite(apv) || apv < 0) apv = 0;
-            apNum += apv * spv;
-            apDen += spv;
-            _nfSpF[b] = (float)spv;
+        if (_contPlan != null && frameIndex >= 0 && frameIndex < _contPlan.W) {
+            FillContinuationFrame(frameIndex);
+        } else {
+            int f = Math.Clamp(frameIndex, 0, Math.Max(0, Frames - 1));
+            FillRawInto(f, _nfF0, _nfSpD, _nfApD, _nfSpF, out double ap);
+            _nfFrame.F0 = _nfF0[0];
+            _nfFrame.Ap = ap;
+            _nfFrame.FrameIndex = frameIndex;
+            _nfFrame.Sp = new ReadOnlyMemory<float>(_nfSpF);
         }
-        _nfSpF[0] = (float)_nfSpD[0];
-        _nfFrame.F0 = _nfF0[0];
-        _nfFrame.Ap = apDen > 0 ? Math.Clamp(apNum / apDen, 0.0, 0.99) : 0.0;
-        _nfFrame.FrameIndex = frameIndex;
-        _nfFrame.Sp = new ReadOnlyMemory<float>(_nfSpF);
         if (_mod != null) {
             return _mod.Modulate(_nfFrame, frameIndex, frameIndex * (_cfg.HopSize / (double)_cfg.SampleRate));
         }

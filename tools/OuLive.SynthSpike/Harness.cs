@@ -545,7 +545,10 @@ internal static class Legato {
         return parts.Length == 0 ? [opt.Lyric] : parts;
     }
 
-    /// <summary>从 CLI 造 TransConfig（帧步长取自 RenderConfig，保证与核网格一致）。</summary>
+    /// <summary>从 CLI 造 TransConfig（帧步长取自 RenderConfig，保证与核网格一致）。
+    /// **K3b-3**：`WindowFloorMs = 0` **显式钉死** —— 尖峰/离线仪器是 K2/K3 的复现器，
+    /// 必须保持"oto overlap 原值"口径（B1/B2/K2 legato 锚逐位不变）；
+    /// 缺省 80 ms 的窗地板只作用于**引擎实时接续段**（`EngineHost`）。</summary>
     public static TransConfig Config(Context ctx, Options opt) {
         var cfg = ctx.CfgFor(opt.Rate);
         return new TransConfig {
@@ -553,30 +556,21 @@ internal static class Legato {
             OverlapOverrideMs = opt.OverlapMs,
             GlideCents = opt.GlideCents,
             ConsStretch = opt.ConsStretch,
+            WindowFloorMs = 0.0,   // K3b-3：离线仪器钉 0（= oto overlap 原值）
         };
     }
 
     /// <summary>逐音符造链（音高来自 `--legato`，别名来自歌词表轮换；oto 三字段逐音符取）。</summary>
     public static List<Transition.NoteChain> Notes(Context ctx, int rate, double ms) {
-        var opt = ctx.Opt;
-        if (string.IsNullOrEmpty(opt.Legato)) throw new InvalidOperationException("未给 --legato");
-        var tones = Tones(opt.Legato);
-        if (tones.Length == 0) throw new InvalidOperationException("--legato 音高列表为空");
-        var lyrics = Lyrics(opt);
-        var cfg = ctx.CfgFor(rate);
         var list = new List<Transition.NoteChain>();
+        var renderers = Renderers(ctx, rate, ms);
+        var opt = ctx.Opt;
+        var tones = Tones(opt.Legato!);
         for (int i = 0; i < tones.Length; i++) {
-            string lyric = lyrics[i % lyrics.Length];
+            string lyric = Lyrics(opt)[i % Lyrics(opt).Length];
             var entry = ctx.EntryFor(lyric, tones[i]);
-            var analyzed = ctx.AnalyzedForWav(ctx.Bank.WavPathOf(entry), rate);
-            double endMs = entry.CutoffMs > 0 ? -entry.CutoffMs : -entry.CutoffMs + entry.OffsetMs;
-            var spec = new NoteSpec {
-                Tone = tones[i], LengthMs = ms, OffsetMs = entry.OffsetMs, EndMs = endMs,
-                ConsonantMs = entry.ConsonantMs, PreutteranceMs = entry.PreutteranceMs,
-                Velocity = 1.0, Gain = ctx.Spec.Gain, PrerollFrames = ctx.Spec.PrerollFrames,
-            };
-            var r = new NoteRenderer(analyzed, cfg, spec);
-            var w = SourceWindow.Build(r, cfg, r.SustainRegion, analyzed.Sp);
+            var w = SourceWindow.Build(renderers[i], ctx.CfgFor(rate), renderers[i].SustainRegion,
+                ctx.AnalyzedForWav(ctx.Bank.WavPathOf(entry), rate).Sp);
             var frames = new PFrame[w.Frames];
             for (int f = 0; f < w.Frames; f++) {
                 frames[f] = new PFrame {
@@ -592,6 +586,37 @@ internal static class Legato {
             });
         }
         return list;
+    }
+
+    /// <summary>
+    /// **K3b 仪器口**：与 <see cref="Notes"/> **同一构造**的逐音符 <see cref="NoteRenderer"/>
+    /// （供"实时接续帧 == 离线 morph 帧"的对照：给第 i 个 renderer 挂尾帧后取帧即可）。
+    /// </summary>
+    public static List<NoteRenderer> Renderers(Context ctx, int rate, double ms) {
+        var opt = ctx.Opt;
+        if (string.IsNullOrEmpty(opt.Legato)) throw new InvalidOperationException("未给 --legato");
+        var tones = Tones(opt.Legato);
+        if (tones.Length == 0) throw new InvalidOperationException("--legato 音高列表为空");
+        var lyrics = Lyrics(opt);
+        var cfg = ctx.CfgFor(rate);
+        var list = new List<NoteRenderer>();
+        for (int i = 0; i < tones.Length; i++) {
+            string lyric = lyrics[i % lyrics.Length];
+            var entry = ctx.EntryFor(lyric, tones[i]);
+            var analyzed = ctx.AnalyzedForWav(ctx.Bank.WavPathOf(entry), rate);
+            list.Add(new NoteRenderer(analyzed, cfg, SpecFor(ctx, entry, tones[i], ms)));
+        }
+        return list;
+    }
+
+    /// <summary>与 <see cref="Notes"/>/<see cref="Renderers"/> 逐字段同口径的 <see cref="NoteSpec"/>。</summary>
+    public static NoteSpec SpecFor(Context ctx, OtoEntry entry, int tone, double ms) {
+        double endMs = entry.CutoffMs > 0 ? -entry.CutoffMs : -entry.CutoffMs + entry.OffsetMs;
+        return new NoteSpec {
+            Tone = tone, LengthMs = ms, OffsetMs = entry.OffsetMs, EndMs = endMs,
+            ConsonantMs = entry.ConsonantMs, PreutteranceMs = entry.PreutteranceMs,
+            Velocity = 1.0, Gain = ctx.Spec.Gain, PrerollFrames = ctx.Spec.PrerollFrames,
+        };
     }
 
     /// <summary>歌词表轮换 + oto 三字段的**可复制打印**（任务书 §6：oto 字段首次启用，先打印 per syllable）。</summary>

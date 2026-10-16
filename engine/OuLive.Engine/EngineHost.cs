@@ -124,6 +124,33 @@ public sealed class EngineHost : IDisposable {
 
     /// <summary>**V97**：歌词选择 CC 号（`OULIVE_CC_LYRIC`，默认 20 ✓）。</summary>
     readonly int _ccLyric = ParseEnv("OULIVE_CC_LYRIC", 20);
+
+    // ---- K3b 实时连音（相邻音符特征域 morph；只在 new 态存在，classic 完全不可见）
+    /// <summary>**K3b-3 定案缺省**（所有者 T12-160 终裁）：morph 窗地板 80 ms（8 帧）= <c>TransConfig.WindowFloorMs</c> 缺省。</summary>
+    const double DefaultWindowFloorMs = 80.0;
+    /// <summary>**K3b-3 定案缺省**（所有者 T12-160 终裁）：prev-tail 长释出 160 ms 凸形。</summary>
+    const double DefaultLongReleaseMs = 160.0;
+
+    /// <summary>开关（`OULIVE_LEGATO`，默认 1 = 开；`=0` ⇒ 完全等同 K3/K4 的 new 态，B2 锚路径）。</summary>
+    readonly bool _legatoEnabled = ParseEnv("OULIVE_LEGATO", 1) != 0;
+    /// <summary>触发资格：相邻音符音高距离上限（半音；`OULIVE_LEGATO_SEMITONES`，默认 12）。</summary>
+    readonly int _legatoMaxSemitones = Math.Max(0, ParseEnv("OULIVE_LEGATO_SEMITONES", 12));
+    /// <summary>morph 窗覆盖值（ms；`OULIVE_LEGATO_MS`，默认 0 = 用 oto `overlap`，上限 80）。</summary>
+    readonly double _legatoOverlapOverrideMs = ParseEnvDouble0("OULIVE_LEGATO_MS");
+    /// <summary>**K3b-3 定案**（所有者 T12-160 终裁）：morph 窗长下限（ms；`OULIVE_LEGATO_MOV_WINDOW_MS`，
+    /// 别名 `OULIVE_MOV_WINDOW_MS`）。**缺省 80 ms（8 帧）** ⇒ 窗 = `max(oto overlap, 80 ms)`；
+    /// 显式 `=0` ⇒ 关回 oto 原值（K3bx T0 档）。与 <see cref="TransConfig.WindowFloorMs"/> 缺省同值。</summary>
+    readonly double _legatoWindowFloorMs = ParseEnvMs("OULIVE_LEGATO_MOV_WINDOW_MS", "OULIVE_MOV_WINDOW_MS", DefaultWindowFloorMs);
+    /// <summary>**K3b-3 定案**（所有者 T12-160 终裁）：接续源（prev voice）释放时长（ms；
+    /// `OULIVE_LEGATO_LONG_RELEASE_MS`，别名 `OULIVE_LONG_RELEASE_MS`）。**缺省 160 ms 凸形**（仅接续场景；
+    /// 其余 release 仍 83 ms 线性）；显式 `=0` ⇒ 关回 83 ms 线性。</summary>
+    readonly double _legatoLongReleaseMs = ParseEnvMs("OULIVE_LEGATO_LONG_RELEASE_MS", "OULIVE_LONG_RELEASE_MS", DefaultLongReleaseMs);
+    readonly long _legatoLongReleaseSamples;
+    /// <summary>morph 曲线/窗长的唯一来源（TransConfig 与 SynthSpike 同默认：FrameMs 取自 RenderConfig）。</summary>
+    readonly Transition _legatoTrans;
+    long _legatoChains, _legatoSkips;
+    /// <summary>复位/keyswitch 等"必须断链"的事件置位；下一次建 voice 时消费并退化。</summary>
+    volatile bool _continuationBlocked;
     int _keySwitchLow = -1;
     int _keySwitchHigh = -1;
     string[] _mapping = [];          // CC → 目标参数映射（M3 才真正作用到渲染）
@@ -150,6 +177,16 @@ public sealed class EngineHost : IDisposable {
         public required INoteStream Stream;
         public required PositionRingBuffer Staging;
         public required Action<long, ReadOnlySpan<float>> Sink;
+        /// <summary>**K3b**：本 voice 不能再作为接续源（被偷声 / panic / 已接过一次 / 复位区）。</summary>
+        public bool NoContinuation;
+        /// <summary>**K3b**：本 voice 的标称 f0（= 首个浊音输出帧的 f0；0 = 全清音）。</summary>
+        public double NominalF0;
+        /// <summary>**K3b**：本 voice 的 oto 三字段（接续诊断）。</summary>
+        public OtoTransFields Oto;
+        /// <summary>**K3b-3 定案**：本 voice 的释放采样数覆盖（0 = 用全局 83 ms 线性）。只对被接续的 prev voice 设置（缺省 160 ms）。</summary>
+        public long ReleaseSamplesOverride;
+        /// <summary>**K3b-3 定案**：释放包络是否走**凸形**（`(1−x)²`）；默认 false = 现行线性（`OULIVE_LONG_RELEASE_MS=0` 时逐位不变）。</summary>
+        public bool ReleaseConvex;
     }
 
     /// <summary>
@@ -192,6 +229,12 @@ public sealed class EngineHost : IDisposable {
         // 本来就比"按块长算"更快出声 ✓）。宿主块长只决定"什么时候来读" ✓。
         _firstChunkFrames = _steadyChunkFrames;
         _config = RenderConfig.ForSampleRate(sampleRate);
+        _legatoTrans = new Transition(new TransConfig {
+            FrameMs = _config.FrameMs,
+            OverlapOverrideMs = _legatoOverlapOverrideMs,
+            WindowFloorMs = _legatoWindowFloorMs,   // K3b-3 定案：缺省 80 ms（env `=0` ⇒ 关回 oto overlap）
+        });
+        _legatoLongReleaseSamples = (long)(_legatoLongReleaseMs / 1000.0 * sampleRate);   // K3b-3 定案：缺省 160 ms 凸形
         _releaseSamples = sampleRate / 12; // ≈83 ms 释放（M1: 用 oto 的尾音 + 包络）
         // 渲染前瞻：既要不小于 40 ms（给合成留时间），又要盖过一个宿主块（否则 2048 采样块一次都供不满）。
         _renderAheadSamples = Math.Max(sampleRate / 25, 2 * hostBlockSamples);
@@ -321,6 +364,22 @@ public sealed class EngineHost : IDisposable {
     public void Start() {
         EnterLowLatencyGc();
         ApplyParamsFromEnv();
+        // **K3b 配方日志**（docs/11 硬纪律 5：开着的实验通路每会话必须打印醒目证据）
+        if (_synthKernel.Enabled && _legatoEnabled) {
+            double floorMs = _legatoTrans.Config.WindowFloorMs;
+            string floorTag = _legatoWindowFloorMs == DefaultWindowFloorMs ? "缺省" : "env 覆盖";
+            string relTag = _legatoLongReleaseMs == DefaultLongReleaseMs ? "缺省"
+                : _legatoLongReleaseMs <= 0 ? "关闭" : "env 覆盖";
+            Console.Error.WriteLine($"[engine] 实时连音=开（K3b：相邻音符特征域 morph）｜**参数已定案（所有者 T12-160 终裁）**" +
+                                    $"｜morph 窗 = max(oto overlap, {floorMs:F0} ms = {floorMs / _config.FrameMs:F0} 帧)（{floorTag}" +
+                                    $"{(_legatoOverlapOverrideMs > 0 ? $"，窗覆盖 {_legatoOverlapOverrideMs:F0} ms" : "")}）" +
+                                    $"｜prev-tail 长释出 = {_legatoLongReleaseMs:F0} ms 凸形（{relTag}，仅接续场景）" +
+                                    $"｜资格=同路径顺序 ±{_legatoMaxSemitones} 半音、prev 在发声/释前、尾帧可取" +
+                                    $"｜退化=断奏（偷声/panic/locate/keyswitch/CC123）" +
+                                    $"｜env 覆盖 OULIVE_MOV_WINDOW_MS / OULIVE_LONG_RELEASE_MS（=0 关）｜关闭键 OULIVE_LEGATO=0");
+        } else if (_synthKernel.Enabled) {
+            Console.Error.WriteLine("[engine] 实时连音=关（OULIVE_LEGATO=0）⇒ 与 K3/K4 的 new 态逐位相同");
+        }
         _token = Guid.NewGuid().ToString("N");
         _listener = new TcpListener(IPAddress.Loopback, 0);
         _listener.Start();
@@ -502,6 +561,33 @@ public sealed class EngineHost : IDisposable {
 
     static int ParseEnv(string name, int fallback) =>
         int.TryParse(Environment.GetEnvironmentVariable(name), out int v) ? v : fallback;
+
+    /// <summary>读 double 型环境变量；缺省/非法/非正 ⇒ 0（K3b 的 `OULIVE_LEGATO_MS`：0 = 用 oto overlap）。</summary>
+    static double ParseEnvDouble0(string name) {
+        string? raw = Environment.GetEnvironmentVariable(name);
+        return raw != null && double.TryParse(raw, System.Globalization.NumberStyles.Float,
+            System.Globalization.CultureInfo.InvariantCulture, out double v) && v > 0 ? v : 0.0;
+    }
+
+    /// <summary>**K3b-3**：读 ms 型环境变量（主名 → 短别名；`OULIVE_LEGATO_MOV_WINDOW_MS` ←→ `OULIVE_MOV_WINDOW_MS`）。
+    /// 容错：合法值 ≥ 0（**显式 0 = 关闭该档**）；未设/非法 ⇒ <paramref name="fallback"/>（引擎缺省定案值）。
+    /// env 覆盖优先于缺省（任务书 §1：`OULIVE_MOV_WINDOW_MS`/`OULIVE_LONG_RELEASE_MS` 手动值优先）。</summary>
+    static double ParseEnvMs(string primary, string alias, double fallback) {
+        if (TryEnvMs(primary, out double v)) return v;
+        if (TryEnvMs(alias, out v)) return v;
+        return fallback;
+    }
+
+    static bool TryEnvMs(string name, out double value) {
+        string? raw = Environment.GetEnvironmentVariable(name);
+        if (raw != null && double.TryParse(raw, System.Globalization.NumberStyles.Float,
+                System.Globalization.CultureInfo.InvariantCulture, out double v) && v >= 0) {
+            value = v;
+            return true;
+        }
+        value = 0;
+        return false;
+    }
 
     /// <summary>**V91**：读 double 型环境变量（容错 + 必须为正 ✓）。用于循环质量阈值。</summary>
     static double ParseEnvDouble(string name, double fallback) {
@@ -920,12 +1006,15 @@ public sealed class EngineHost : IDisposable {
                 int n = (int)(to - from);
                 voice.Staging.Read(from, n, _voiceScratch.AsSpan(0, n));
                 long sustainEnd = voice.EndSample ?? long.MaxValue;
+                // **K3b-3**：只有接续源（prev）会被设为覆盖值/凸形；未覆盖（`=0`）与非凸形与 HEAD 逐位相同。
+                long release = voice.ReleaseSamplesOverride > 0 ? voice.ReleaseSamplesOverride : _releaseSamples;
                 for (int i = 0; i < n; i++) {
                     long pos = from + i;
                     double fade = 1.0;
                     if (sustainEnd != long.MaxValue && pos > sustainEnd) {
-                        fade = 1.0 - (double)(pos - sustainEnd) / _releaseSamples;
+                        fade = 1.0 - (double)(pos - sustainEnd) / release;
                         if (fade <= 0) continue;
+                        if (voice.ReleaseConvex) fade *= fade;   // K3b-3：凸形（(1−x)²）
                     }
                     float value = (float)(_voiceScratch[i] * fade);
                     int index = (offset + i) * 2;
@@ -1212,7 +1301,10 @@ public sealed class EngineHost : IDisposable {
                         v.EndSample = nowPlayhead;
                         v.StopSample = Math.Min(v.StopSample, nowPlayhead + _releaseSamples / 4);
                     }
+                    // **K3b**：panic 之后不接续（任务书 §3 规则 1：panic ⇒ 断奏）。
+                    foreach (var v in _voices) v.NoContinuation = true;
                 }
+                _continuationBlocked = true;
                 // **V78/V80：只有当宿主"明确要求全部关闭"（CC 120/123，插件置 b=1）时，
                 // 才作废"排队中等分析的 note_on"与"暂存的 note_off"** ✗
                 // ⚠ V80 修正：我们自己的"空闲 Panic"（b=0）**绝不能**这么做 ——
@@ -1239,6 +1331,7 @@ public sealed class EngineHost : IDisposable {
             case OuLiveEventType.Locate:
             case OuLiveEventType.TransportStop:
                 lock (_voicesLock) _voices.Clear();
+                _continuationBlocked = true;   // **K3b**：时间线跳转 ⇒ 断链（复位 = 乐句边界）
                 break;
             default:
                 break; // PITCH_BEND / TRANSPORT_START / TEMPO：后续接入
@@ -1392,7 +1485,8 @@ public sealed class EngineHost : IDisposable {
         if (_cache.TryPeek(wavPath, _config, out var analyzed)) {
             Console.Error.WriteLine($"[trace] {Environment.TickCount64} note_on(快路径) tone={ev.A} " +
                                     $"playhead={_shm.Playhead} commit={_commitFrontier}");
-            CreateVoice(ev, entry, analyzed);
+            // **K3b**：渲染线程快路径才允许接续（无并发；慢路径的尾帧已陈旧 ⇒ 断奏）。
+            CreateVoice(ev, entry, analyzed, allowContinuation: true);
             return;
         }
 
@@ -1470,8 +1564,92 @@ public sealed class EngineHost : IDisposable {
         }
     }
 
+    /// <summary>
+    /// **K3b 触发资格 + 尾帧登记**（任务书 §3 规则 1/2）。全部在**渲染线程**上、只读上一 voice 的特征：
+    ///   ① 存在"上一 voice"（= 最近启动的一路）且它**未被失格**（偷声/panic/复位/已接过一次）；
+    ///   ② 同歌词路径顺序（= 最近一路，且中间没有复位/keyswitch 的置位标志）；
+    ///   ③ |Δ音高| ≤ `OULIVE_LEGATO_SEMITONES`（默认 12）；
+    ///   ④ 上一 voice 仍**发声或处于释前**（`StopSample > startSample`）；
+    ///   ⑤ **尾帧可取**：边界帧号 b = (startSample − prev.StartSample)/hop（钳到"已渲染帧数"，causal），且 b ≥ W。
+    /// 任何一条不满足 ⇒ 返回 false ⇒ **退化为现行断奏路径**（绝对安全，K3b-R2）。
+    /// </summary>
+    bool TryAttachContinuation(in OuLiveEvent ev, OtoEntry entry, NoteRenderer renderer, long startSample, out string reason) {
+        reason = "（接续成功）";
+        if (_continuationBlocked) {
+            _continuationBlocked = false;
+            reason = "复位/keyswitch/panic/locate 已置位（断链）";
+            return false;
+        }
+        Voice? prev;
+        lock (_voicesLock) {
+            prev = _voices.Count > 0 ? _voices[^1] : null;
+        }
+        if (prev == null) { reason = "无上一 voice（第一个音符 ⇒ B2 锚路径）"; return false; }
+        if (prev.NoContinuation) { reason = "上一 voice 已失格（偷声/panic/复位/已接过一次）"; return false; }
+        if (!prev.Stream.Note.HasSynthKernel) { reason = "上一 voice 非 new 态"; return false; }
+        int distance = Math.Abs(ev.A - prev.Tone);
+        if (distance > _legatoMaxSemitones) { reason = $"音高距离 {distance} > {_legatoMaxSemitones} 半音"; return false; }
+        if (prev.EndSample != null && prev.StopSample <= startSample) { reason = "上一 voice 已完全释放"; return false; }
+
+        int hop = _config.HopSize;
+        int b = (int)((startSample - prev.StartSample) / hop);
+        if (b <= 0) { reason = "边界早于上一 voice 起点"; return false; }
+        int rendered = prev.Stream.RenderedFrames;
+        if (b > rendered) b = rendered;                    // **causal**：只取"已渲染过的"帧
+        int prevTotal = prev.Stream.Note.Frames;
+        var oto = new OtoTransFields(entry.OverlapMs, entry.ConsonantMs, entry.CutoffMs);
+        int w = _legatoTrans.WindowFramesFor(oto, prevTotal, renderer.Frames);
+        if (b < w) { reason = $"尾帧不足（边界帧 b={b} < W={w}）"; return false; }
+
+        // 尾帧 = 上一 voice 的 [b−W, b)：**过去帧的常量登记**（风险 K3b-R1：W ≤ 8 帧 ≈ 32 KB）。
+        int spSize = _config.SpSize;
+        var frames = new PFrame[w];
+        var pool = new float[(long)w * spSize];
+        var prevNote = prev.Stream.Note;
+        for (int j = 0; j < w; j++) {
+            var src = prevNote.RawFrameAt(b - w + j);
+            var sp = src.Sp.Span;
+            long off = (long)j * spSize;
+            int n = Math.Min(spSize, sp.Length);
+            for (int bb = 0; bb < n; bb++) pool[off + bb] = sp[bb];
+            for (int bb = n; bb < spSize; bb++) pool[off + bb] = 0f;
+            frames[j] = new PFrame {
+                F0 = src.F0, Ap = src.Ap, FrameIndex = src.FrameIndex,
+                Sp = new ReadOnlyMemory<float>(pool, (int)off, spSize),
+            };
+        }
+        var tail = new Transition.PrevTail {
+            Frames = frames, TotalFrames = prevTotal, NominalF0 = prev.NominalF0,
+            Oto = prev.Oto, Tone = prev.Tone,
+        };
+        if (!renderer.AttachContinuation(tail, oto, _legatoTrans)) { reason = "挂接失败"; return false; }
+        prev.NoContinuation = true;    // 同一 prev 只作一次接续源（防和弦/重复触发）
+        // **K3b-3 定案**：把"被接续的 prev voice"的释放放宽为 long-release（仅接续场景；缺省 160 ms 凸形）。
+        // 「实时推迟限制依旧」：只在 prev 已经开始释放（EndSample 已定）时生效，且不越过该 voice 的自然渲染终点。
+        // `OULIVE_LONG_RELEASE_MS=0` ⇒ 关回现行 83 ms 线性（逐位不变）。
+        if (_legatoLongReleaseSamples > 0 && prev.EndSample != null) {
+            prev.ReleaseSamplesOverride = _legatoLongReleaseSamples;
+            prev.ReleaseConvex = true;
+            prev.StopSample = Math.Min(prev.StartSample + (long)prev.Stream.Note.Frames * hop,
+                                       prev.EndSample.Value + _legatoLongReleaseSamples);
+        }
+        Interlocked.Increment(ref _legatoChains);
+        double floorMs = _legatoTrans.Config.WindowFloorMs;
+        if (_verbose || Environment.GetEnvironmentVariable("OULIVE_LEGATO_LOG") == "1") {
+            Console.Error.WriteLine($"[engine][legato] 接续 tone={prev.Tone}→{ev.A}（Δ={distance} 半音）" +
+                                    $"｜窗 = max(oto overlap, {floorMs:F0} ms = {floorMs / _config.FrameMs:F0} 帧) ⇒ 本接续 W={w} 帧" +
+                                    $"（边界帧 b={b}/{prevTotal}，尾帧已登记 {w * spSize * 4 / 1024} KB）" +
+                                    $"｜prev-tail 长释出 = {_legatoLongReleaseMs:F0} ms 凸形（已定案 · 所有者 T12-160 终裁）");
+        }
+        return true;
+    }
+
     /// <summary>用已分析好的样本建 voice（渲染线程与准备线程都会调用）。</summary>
-    void CreateVoice(in OuLiveEvent ev, OtoEntry entry, AnalyzedSample analyzed) {
+    /// <param name="allowContinuation">**K3b**：是否允许尝试"接续上一 voice"（实时连音）。
+    /// 只有**渲染线程**的快路径给 true —— 准备线程（慢路径）与渲染线程并发，读上一 voice 的
+    /// 特征缓冲会数据竞争（docs/11 硬纪律：核心循环不加锁）；慢路径本就晚了 150–390 ms，
+    /// 其尾帧已陈旧 ⇒ 按规则 1 退化为断奏。</param>
+    void CreateVoice(in OuLiveEvent ev, OtoEntry entry, AnalyzedSample analyzed, bool allowContinuation = false) {
         double end = entry.CutoffMs > 0 ? -entry.CutoffMs : -entry.CutoffMs + entry.OffsetMs;
         var spec = new NoteSpec {
             Tone = ev.A,
@@ -1491,12 +1669,22 @@ public sealed class EngineHost : IDisposable {
             LoopQualityMaxRatio = _loopMaxRatio,   // V91：OULIVE_LOOP_MAX_RATIO（默认 1.0，保守 ✓）
             LoopFadeFrames = _loopFadeFrames,      // V92：OULIVE_LOOP_FADE_MS（默认 3 帧 = 30 ms ✓）
         };
+        // 落点只受**提交前沿**限制：更早的位置已经发给插件，改不了。
+        long startSample = Math.Max(ev.SampleTime, _commitFrontier);
         var renderer = new NoteRenderer(analyzed, _config, spec);
+        // **K3b 接续**（只在 new 态、渲染线程快路径、且过了触发资格门时挂接）。
+        if (allowContinuation && _legatoEnabled && _synthKernel.Enabled) {
+            if (!TryAttachContinuation(ev, entry, renderer, startSample, out string why)) {
+                Interlocked.Increment(ref _legatoSkips);
+                if ((Interlocked.Read(ref _legatoSkips) <= 8) ||
+                    Environment.GetEnvironmentVariable("OULIVE_LEGATO_LOG") == "1") {
+                    Console.Error.WriteLine($"[engine][legato] 退化(tone={ev.A})：{why} ⇒ 断奏（现行行为）");
+                }
+            }
+        }
         var staging = RentStaging();
         var stream = _synthKernel.CreateStream(renderer);
         _synthKernel.AttachStaging(renderer, new RingStaging(staging));
-        // 落点只受**提交前沿**限制：更早的位置已经发给插件，改不了。
-        long startSample = Math.Max(ev.SampleTime, _commitFrontier);
         Console.Error.WriteLine($"[trace] {Environment.TickCount64} CreateVoice tone={ev.A} " +
                                 $"startSample={startSample} commit={_commitFrontier} playhead={_shm.Playhead}");
         var voice = new Voice {
@@ -1508,6 +1696,9 @@ public sealed class EngineHost : IDisposable {
             Stream = stream,
             Staging = staging,
             Sink = null!,
+            // K3b：标称 f0 只在 new 态需要（接续源登记）；classic 路径不做任何额外计算。
+            NominalF0 = _synthKernel.Enabled ? renderer.NominalF0OfNote() : 0.0,
+            Oto = new OtoTransFields(entry.OverlapMs, entry.ConsonantMs, entry.CutoffMs),
         };
         voice.Sink = (pos, span) => {
             long absolute = voice.StartSample + pos;
@@ -1557,6 +1748,8 @@ public sealed class EngineHost : IDisposable {
                 if (oldest != null) {
                     oldest.EndSample = startSample;
                     oldest.StopSample = Math.Min(oldest.StopSample, startSample + _releaseSamples / 2);
+                    // **K3b**：被偷声的 voice 不能作为接续源（任务书 §3 规则 1）。
+                    oldest.NoContinuation = true;
                     Interlocked.Increment(ref _voiceSteals);
                 }
             }
@@ -1599,6 +1792,7 @@ public sealed class EngineHost : IDisposable {
                 bool changed = _lyricIndex != 0 || _lyricSelect >= 0;
                 _lyricIndex = 0;
                 _lyricSelect = -1;   // **V97**：复位同时取消"CC 选择"，回到顺序消耗 ✓
+                _continuationBlocked = true;   // **K3b**：keyswitch 命中 ⇒ 断链（下一音退化断奏）
                 Console.Error.WriteLine($"[engine] 复位：tone={tone} 落在复位区 " +
                                         $"[{_keySwitchLow},{_keySwitchHigh}] ⇒ 歌词回到第一个音素、并取消 CC 选择" +
                                         (changed ? "" : "（本来就在开头）"));
@@ -1831,7 +2025,7 @@ public sealed class EngineHost : IDisposable {
                         break;
                     }
                     case "stats": {
-                        var payload = JsonSerializer.Serialize(new {
+                        string payload = JsonSerializer.Serialize(new {
                             underruns = _shm.UnderrunCount,
                             overruns = _shm.OverrunCount,
                             voicebank = _voicebank?.Name,
@@ -1853,6 +2047,15 @@ public sealed class EngineHost : IDisposable {
                             steadyChunkFrames = _steadyChunkFrames,
                             firstChunkFrames = _firstChunkFrames,
                         });
+                        // **K3b**：new 态追加只读诊断字段（`ready` 供微型宿主判就绪；legato 计数供 B4）。
+                        // **classic 不追加** ⇒ classic 的 stats 响应**逐字节不变**（零变化）。
+                        if (_synthKernel.Enabled) {
+                            payload = payload[..^1]
+                                + $",\"ready\":{(_ready ? "true" : "false")}"
+                                + $",\"legatoEnabled\":{(_legatoEnabled ? "true" : "false")}"
+                                + $",\"legatoChains\":{Interlocked.Read(ref _legatoChains)}"
+                                + $",\"legatoSkips\":{Interlocked.Read(ref _legatoSkips)}}}";
+                        }
                         await writer.WriteLineAsync(Reply(id, true, payload, null));
                         break;
                     }

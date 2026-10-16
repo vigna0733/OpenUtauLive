@@ -398,7 +398,7 @@ public static class Program {
                                     $" oto overlap={entry.OverlapMs:F0} consonant={entry.ConsonantMs:F0} cutoff={entry.CutoffMs:F0} ms" +
                                     $" 帧数={notes[^1].Frames.Length}");
         }
-        var trans = new Transition(new TransConfig { FrameMs = cfg.FrameMs, OverlapOverrideMs = 0, GlideCents = 0, ConsStretch = 1 });
+        var trans = new Transition(new TransConfig { FrameMs = cfg.FrameMs, OverlapOverrideMs = 0, GlideCents = 0, ConsStretch = 1, WindowFloorMs = 0 });
         var chain = trans.BuildChain(notes, out var info);
         SustainModulator? mod = null;
         if (state.ModDepth > 0) {

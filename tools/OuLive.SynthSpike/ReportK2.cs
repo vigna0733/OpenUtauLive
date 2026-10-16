@@ -968,7 +968,7 @@ internal static class ReportK2 {
             new() { Tone = 69, NominalF0 = f0, Frames = Mk(0.05, noteLen), Oto = new OtoTransFields(w * 10, 50, 30), Alias = "probe" },
             new() { Tone = 69, NominalF0 = f0, Frames = Mk(0.50, noteLen), Oto = new OtoTransFields(w * 10, 50, 30), Alias = "probe" },
         };
-        var tr = new Transition(new TransConfig { FrameMs = 10, OverlapOverrideMs = w * 10, GlideCents = 0 });
+        var tr = new Transition(new TransConfig { FrameMs = 10, OverlapOverrideMs = w * 10, GlideCents = 0, WindowFloorMs = 0 });
         var chain = tr.BuildChain(notes, out var cinfo);
         int aw = cinfo.MorphWindows[0].Start, aw2 = cinfo.MorphWindows[0].End;
         int m0 = aw * cfg.HopSize, m1 = aw2 * cfg.HopSize;

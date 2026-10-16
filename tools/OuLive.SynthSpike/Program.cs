@@ -84,6 +84,49 @@ internal sealed class Options {
     /// <summary>`--k3-driver-selftest`：阶段二 `KernelWindowDriver` 三项自证 + 暂存优先自证。</summary>
     public bool K3DriverSelfTest;
 
+    // ---------------- K3b（任务书 tasks/K3b-实时连音.md）
+    /// <summary>`--k3b-report`：B1 增量 == 离线逐位（多场景）。</summary>
+    public bool K3bReport;
+    /// <summary>`--k3b-live`：微型宿主（节奏检查器）驱动真引擎进程产音频（B3/B4/B6）。</summary>
+    public bool K3bLive;
+    /// <summary>`--k3b-live-notes "tone:atMs:lenMs[,...]"`：音符序列。</summary>
+    public string? K3bLiveNotes;
+    /// <summary>`--k3b-live-block N`：宿主块长。</summary>
+    public int K3bLiveBlock = 512;
+    /// <summary>`--k3b-live-seconds S`：观察时长（秒）。</summary>
+    public double K3bLiveSeconds = 2.0;
+    /// <summary>`--k3b-live-paced`：按墙钟节拍消费（欠载判据；否则等引擎供数）。</summary>
+    public bool K3bLivePaced;
+    /// <summary>`--k3b-live-legato {on,off}`：设 `OULIVE_LEGATO`。</summary>
+    public string K3bLiveLegato = "on";
+    /// <summary>`--k3b-live-out <wav>`：捕获音频落盘（float32 mono）。</summary>
+    public string? K3bLiveOut;
+    /// <summary>`--k3b-live-script {none,cc123,locate,steal,keyswitch}`：边界场景注入。</summary>
+    public string K3bLiveScript = "none";
+    /// <summary>`--k3b-live-keyswitch "lo-hi"`：控制面 setLyrics 的复位区。</summary>
+    public string? K3bLiveKeySwitch;
+    /// <summary>`--k3b-live-lyrics "a|i|u"`：控制面 setLyrics 的歌词表（`|` 分隔）。</summary>
+    public string K3bLiveLyrics = "";
+    /// <summary>`--k3b-live-workdir <dir>`：引擎日志落盘目录。</summary>
+    public string? K3bLiveWorkDir;
+    /// <summary>`--k3b-live-engine <path>`：指定引擎可执行文件（默认本仓库 Release 产物；用于 A/B 对照旧构建）。</summary>
+    public string? K3bLiveEngine;
+    /// <summary>`--k3b-live-lookahead-ms N`：让引擎把提交前瞻提高到 N ms（`OULIVE_LOOKAHEAD_MS`／PDC；
+    /// 吸收宿主侧抖动——doc/引擎注释里"宿主可要求更长前瞻"的同一机制）。</summary>
+    public int K3bLiveLookaheadMs;
+    /// <summary>`--k3b-live-synthk {new,classic}`：子进程的 `OULIVE_SYNTHK`（默认 new；classic 用于回归对照）。</summary>
+    public string K3bLiveSynthK = "new";
+    /// <summary>**K3b-3**：`--k3b-live-mov-window-ms <ms>` ⇒ 子进程 `OULIVE_LEGATO_MOV_WINDOW_MS`
+    /// （morph 窗长下限，窗 = max(oto overlap, 该值)）。**不传 = 不设** ⇒ 引擎缺省 **80 ms = 8 帧**（已定案）；
+    /// `=0` 显式关回 oto 原值（T0）。</summary>
+    public double K3bLiveMovWindowMs;
+    /// <summary>**K3b-3**：`--k3b-live-long-release-ms <ms>` ⇒ 子进程 `OULIVE_LEGATO_LONG_RELEASE_MS`
+    /// （接续源 prev voice 的凸形释放时长）。**不传 = 不设** ⇒ 引擎缺省 **160 ms 凸形**（已定案）；
+    /// `=0` 显式关回 83 ms 线性。</summary>
+    public double K3bLiveLongReleaseMs;
+    /// <summary>`--k3b-step "wav,fromFrame,toFrame"` ×2：morph 窗谱步进对照（B3）。</summary>
+    public string? K3bStepA, K3bStepB;
+
     // ---------------- R11（K4 · 真机双路一致性）：一次性音频格式转换入口（工具侧，只读复用 WavReader）
     /// <summary>`--convert-stereo &lt;in&gt; &lt;out&gt;`：正规 RIFF walk 读入（JUNK/fact 等前缀块 + 立体声逐帧平均），
     /// 写 **mono float32**。用于把所有者 FL 真机录音（stereo float32）转成与离线素材同口径的 mono 素材。
@@ -139,6 +182,10 @@ public static class Program {
         // R11 转换入口：与合成核无关，早退（不 Prepare 音源上下文）。
         if (_opt.ConvertStereoIn != null || _opt.ConvertStereoOut != null) return ConvertStereo(root);
 
+        // K3b：morph 窗步进对照（只读两段 wav）与微型宿主（真引擎进程）——都不需要尖峰上下文。
+        if (_opt.K3bStepA != null) return ReportK3b.Step(root, _opt.K3bStepA, _opt.K3bStepB!);
+        if (_opt.K3bLive) return RunK3bLive(root);
+
         if (_opt.ListAliases) {
             string dir0 = ResolveVoicebankDir(root);
             var bank0 = Voicebank.Load(dir0);
@@ -160,7 +207,72 @@ public static class Program {
         if (_opt.K2Report) return ReportK2.Run(ctx);
         if (_opt.K2Ab) return ReportK2.Ab(ctx);
         if (_opt.K3DriverSelfTest) return ReportK3.DriverSelfTest(ctx);
+        if (_opt.K3bReport) return ReportK3b.Run(ctx);
         return SingleRun(ctx);
+    }
+
+    /// <summary>
+    /// **K3b 微型宿主（节奏检查器）**：拉起真引擎进程，经共享内存按宿主块长驱动一段音符序列，
+    /// 产音频与契约数字（B3/B4/B6）。引擎日志（stderr）落盘到 `--k3b-live-workdir`。
+    /// </summary>
+    static int RunK3bLive(string root) {
+        if (string.IsNullOrEmpty(_opt.K3bLiveNotes)) {
+            Console.Error.WriteLine("--k3b-live 需要 --k3b-live-notes \"tone:atMs:lenMs[,...]\"");
+            return 1;
+        }
+        var notes = _opt.K3bLiveNotes.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Select(MiniHost.NoteSpec.Parse).ToList();
+        string voicebank = ResolveVoicebankDir(root);
+        string work = _opt.K3bLiveWorkDir ?? Path.Combine(Path.GetTempPath(), "opencode", "k3b-live");
+        string outWav = _opt.K3bLiveOut ?? "";
+        if (outWav.Length > 0 && !Path.IsPathRooted(outWav)) outWav = Path.Combine(root, outWav);
+        var lyrics = _opt.K3bLiveLyrics.Length > 0
+            ? _opt.K3bLiveLyrics.Split('|', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            : Array.Empty<string>();
+
+        bool legato = _opt.K3bLiveLegato != "off";
+        var r = MiniHost.Run(root, voicebank, notes, _opt.Rate, _opt.K3bLiveBlock, _opt.K3bLiveSeconds,
+            _opt.K3bLivePaced, legato, _opt.K3bLiveScript, _opt.K3bLiveKeySwitch, lyrics, outWav, work,
+            _opt.K3bLiveLookaheadMs, _opt.K3bLiveEngine, _opt.K3bLiveSynthK,
+            _opt.K3bLiveMovWindowMs, _opt.K3bLiveLongReleaseMs);
+
+        Console.WriteLine("== K3b 微型宿主（节奏检查器，真引擎进程）==");
+        Console.WriteLine($"  音源/采样率      {voicebank} / {r.Rate} Hz");
+        Console.WriteLine($"  块长/节拍        block={_opt.K3bLiveBlock}｜{(_opt.K3bLivePaced ? "按墙钟（欠载判据）" : "等引擎供数")}" +
+                          $"｜时长 {_opt.K3bLiveSeconds:F2} s");
+        Console.WriteLine($"  实时连音         OULIVE_LEGATO={(legato ? "1（开）" : "0（关 = K3/K4 new 态）")}｜场景脚本={_opt.K3bLiveScript}" +
+                          $"｜窗={(_opt.K3bLiveMovWindowMs > 0 ? $"{_opt.K3bLiveMovWindowMs:F0} ms（CLI）" : "缺省 80 ms")}" +
+                          $"｜长释出={(_opt.K3bLiveLongReleaseMs > 0 ? $"{_opt.K3bLiveLongReleaseMs:F0} ms 凸形（CLI）" : "缺省 160 ms 凸形")}");
+        Console.WriteLine($"  音符序列         {string.Join(" ", notes.Select(n => $"{n.Tone}@{n.AtMs:F0}+{n.LenMs:F0}"))}");
+        Console.WriteLine($"  读取帧数/欠载    {r.ReadFrames}/{_opt.Rate * _opt.K3bLiveSeconds:F0}｜**欠载块 {r.Underruns}**" +
+                          (r.Underruns > 0 ? $"（首次 @{r.FirstUnderrunMs:F1} ms）" : ""));
+        Console.WriteLine($"  峰值 / RMS       {r.Peak:F4} / {r.Rms:F5}｜按键→首样本 {r.FirstSoundMs:F1} ms");
+        Console.WriteLine($"  块边界跳变(>0.25) {r.BoundaryJumps}｜整块全零 {r.SilentBlocks}｜单块最大等待 {r.MaxWaitMs:F1} ms");
+        Console.WriteLine($"  引擎计数（stderr）起音={r.NotesStartedLog}｜接续={r.LegatoChainsLog}｜退化={r.LegatoSkipsLog}");
+        Console.WriteLine($"  样本字节 sha256  {r.Sha}");
+        if (outWav.Length > 0) Console.WriteLine($"  输出            {outWav}");
+        Console.WriteLine($"  引擎日志        {work}");
+
+        // ---- 从引擎 stderr 抽出每个音符的**实际落点**（B3 定位 morph 窗；B4 退化证据）
+        int hop = RenderConfig.ForSampleRate(r.Rate).HopSize;
+        var trace = new List<string>();
+        foreach (string line in r.EngineStderr.Split('\n')) {
+            string t = line.Trim();
+            if (t.Contains("CreateVoice tone=") || t.Contains("[engine][legato]")) trace.Add(t);
+        }
+        Console.WriteLine("  --- 引擎 trace（落点 + 接续/退化）---");
+        foreach (string t in trace.Take(80)) Console.WriteLine($"    {t}");
+        // 每个音高**最后一次** CreateVoice 的 startSample（= 测量段那一次；预热段在前）→ 帧号（供 --k3b-step）
+        foreach (var g in notes.Select(n => n.Tone).Distinct()) {
+            var ms = System.Text.RegularExpressions.Regex.Matches(r.EngineStderr, $"CreateVoice tone={g} startSample=(\\d+)");
+            if (ms.Count > 0) {
+                long s = long.Parse(ms[ms.Count - 1].Groups[1].Value);
+                Console.WriteLine($"  boundary(tone={g}) startSample={s} → 帧 {s / hop}（命中 {ms.Count} 次：[{string.Join(",", ms.Cast<System.Text.RegularExpressions.Match>().Select(m => m.Groups[1].Value))}]）");
+            }
+        }
+        bool ok = r.Peak > 0.01 && (_opt.K3bLivePaced ? r.Underruns == 0 : true);
+        Console.WriteLine(ok ? "== 微型宿主结论：有声音（paced 时还需 0 欠载）==" : "== 微型宿主**异常** ==");
+        return ok ? 0 : 2;
     }
 
     /// <summary>音源目录解析（--voicebank &gt; OULIVE_VOICEBANK &gt; 项目自带合成音源，含 R-30 护栏）。</summary>
@@ -226,6 +338,30 @@ public static class Program {
                 case "--k2-report": o.K2Report = true; break;
                 case "--k2-ms": o.K2Ms = double.Parse(Value("--k2-ms") ?? "800"); break;
                 case "--k3-driver-selftest": o.K3DriverSelfTest = true; break;
+                case "--k3b-report": o.K3bReport = true; break;
+                case "--k3b-live": o.K3bLive = true; break;
+                case "--k3b-live-notes": o.K3bLiveNotes = Value("--k3b-live-notes"); break;
+                case "--k3b-live-block": o.K3bLiveBlock = int.Parse(Value("--k3b-live-block") ?? "512"); break;
+                case "--k3b-live-seconds": o.K3bLiveSeconds = double.Parse(Value("--k3b-live-seconds") ?? "2.0"); break;
+                case "--k3b-live-paced": o.K3bLivePaced = true; break;
+                case "--k3b-live-legato": o.K3bLiveLegato = Value("--k3b-live-legato") ?? "on"; break;
+                case "--k3b-live-out": o.K3bLiveOut = Value("--k3b-live-out"); break;
+                case "--k3b-live-script": o.K3bLiveScript = Value("--k3b-live-script") ?? "none"; break;
+                case "--k3b-live-keyswitch": o.K3bLiveKeySwitch = Value("--k3b-live-keyswitch"); break;
+                case "--k3b-live-lyrics": o.K3bLiveLyrics = Value("--k3b-live-lyrics") ?? ""; break;
+                case "--k3b-live-workdir": o.K3bLiveWorkDir = Value("--k3b-live-workdir"); break;
+                case "--k3b-live-engine": o.K3bLiveEngine = Value("--k3b-live-engine"); break;
+                case "--k3b-live-lookahead-ms": o.K3bLiveLookaheadMs = int.Parse(Value("--k3b-live-lookahead-ms") ?? "0"); break;
+                case "--k3b-live-synthk": o.K3bLiveSynthK = Value("--k3b-live-synthk") ?? "new"; break;
+                case "--k3b-live-mov-window-ms": o.K3bLiveMovWindowMs = double.Parse(Value("--k3b-live-mov-window-ms") ?? "0"); break;
+                case "--k3b-live-long-release-ms": o.K3bLiveLongReleaseMs = double.Parse(Value("--k3b-live-long-release-ms") ?? "0"); break;
+                case "--k3b-step": {
+                    int at0 = Array.IndexOf(args, "--k3b-step");
+                    if (args.Length < at0 + 3) throw new ArgumentException("--k3b-step 需要两个参数：\"<wav>,<from>,<to>\" ×2");
+                    o.K3bStepA = args[at0 + 1];
+                    o.K3bStepB = args[at0 + 2];
+                    break;
+                }
                 case "--convert-stereo": {
                     int at0 = Array.IndexOf(args, "--convert-stereo");
                     if (args.Length < at0 + 3) throw new ArgumentException("--convert-stereo 需要两个参数：<in> <out>");
@@ -240,8 +376,8 @@ public static class Program {
             o.Synth = "harmonic";
         }
         if (!o.Help && !o.Report && !o.ListAliases && !o.K1Report && !o.K1Ab && !o.K1Stats && !o.K1Ladder && !o.K1cProbe
-            && !o.K1cContinuity && !o.K2Report && !o.K2Ab && !o.K3DriverSelfTest && o.Legato == null
-            && o.ConvertStereoIn == null) {
+            && !o.K1cContinuity && !o.K2Report && !o.K2Ab && !o.K3DriverSelfTest && !o.K3bReport && !o.K3bLive
+            && o.Legato == null && o.ConvertStereoIn == null && o.K3bStepA == null) {
             if (o.Synth is not ("classic" or "pulse" or "harmonic")) {
                 throw new ArgumentException("必须指定 --synth {classic,pulse,harmonic}");
             }
@@ -305,6 +441,21 @@ public static class Program {
           --k2-report            K2：跑 L1–L8 并写 artifacts\{prefix}-compare.md（**须显式 --art-prefix**）
           --k2-ab                K2：生成断奏 vs 连音成对 wav（两音源、2/4 音符双场景；**须显式 --art-prefix**）
           --k3-driver-selftest   K3（裁K3 阶段二）：KernelWindowDriver 三项自证 + 暂存优先自证（--out 可落盘）
+          --k3b-report           K3b/B1：增量 BeginNote == 离线 BuildChain 逐位（多场景：2/4 音符、ovl/cons/glide/mod/双采样率）
+          --k3b-live             K3b/B3/B4/B6：微型宿主（节奏检查器）驱动**真引擎进程**产音频
+              --k3b-live-notes "tone:atMs:lenMs[,…]"   音符序列（必填）
+              --k3b-live-block <N>                      宿主块长（默认 512）
+              --k3b-live-seconds <s>                     观察时长（默认 2.0）
+              --k3b-live-paced                           按墙钟节拍消费（欠载判据）
+              --k3b-live-legato {on,off}                 设 OULIVE_LEGATO（默认 on）
+              --k3b-live-script {none,cc123,locate,steal,keyswitch}  边界场景注入
+              --k3b-live-keyswitch "36-47"               控制面 setLyrics 的复位区
+              --k3b-live-lyrics "a|i|u"                  控制面 setLyrics 的歌词表
+              --k3b-live-out <wav>                       捕获音频落盘（float32 mono）
+              --k3b-live-workdir <dir>                   引擎日志落盘目录
+              --k3b-live-mov-window-ms <ms>              morph 窗长地板（窗 = max(oto overlap, ms)）；不传 = 引擎缺省 80 ms = 8 帧（K3b-3 定案）；0 = 关回 oto
+              --k3b-live-long-release-ms <ms>            接续源 prev 凸形释放；不传 = 引擎缺省 160 ms 凸形（K3b-3 定案）；0 = 关回 83 ms 线性
+          --k3b-step "wav,from,to" "wav,from,to"    K3b/B3：morph 窗谱步进对照（K2 裁K2-3 口径）
           --convert-stereo <in> <out>  R11：正规 RIFF walk 读入（JUNK/fact 前缀块 + 立体声平均）→ 写 mono float32
           --k1-ladder-alt-voicebank <dir>   爬梯报告一并测量的第二音源目录（默认不测）
           --k1-ladder-alt-lyric <别名>      第二音源别名
