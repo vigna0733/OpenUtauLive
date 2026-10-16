@@ -82,3 +82,14 @@
 - **实测结果：窗口嵌在 FL 的插件面板内部（embedded）**——`set_parent` 被调用，`WS_CHILD+SetParent` 形态在 FL/Fruity Wrapper 上成立。
 - 判定含义：S2 控件批按**嵌入形态**设计（随面板尺寸工作、无独立标题栏）；C 外部面板兜底**降为纯备档**。
 - 定案去处：docs/07 §11.3 附定案行；codewise D126 记"U1=embedded 定案"（v35）。
+
+---
+
+## 17. S2 跟进登记（2026-10-16）
+
+| # | 事项 | 处置 |
+|---|---|---|
+| F-1 | **冒烟仪器首次误写用户 `plugin.log`**（进程内 SetEnvironmentVariable 不影响已启动子进程的 CRT getenv 快照）——agent 已按最后一次启动标记截断还原，改由父进程设 `OULIVE_LOG_PATH` 隔离后续 | 教训：仪器日志一律隔离路径；截断还原=相应对仪器而非对用户数据。S3 派发带提醒：**仪器落笔只能进 artifacts/** |
+| F-2 | 控件未新建 .cpp（避免动 CMakeLists = 违反 ark 零 diff 边界）——S2 落在 plugin_gui.{h,cpp} 内 | 若后续文件超 ~800 行，S4 开批时允许 plugin/src/gui/ 加新 gcc 源文件 + CMakeLists +N 行（届时属白名单，需预先申报）|
+| F-3 | 四旋钮固定盯默认 CC1/11/2/4，**若工程用非默认 setMapping 则不跟随** | owner 待验项（docs/07 §11.4 已标）；MVP 不做跟随；若你 FL 用 CH 题 setMapping 请报 |
+| F-4 | U1 定案（embedded）已入 §16 | 关 |
