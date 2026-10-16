@@ -93,3 +93,5 @@
 | F-2 | 控件未新建 .cpp（避免动 CMakeLists = 违反 ark 零 diff 边界）——S2 落在 plugin_gui.{h,cpp} 内 | 若后续文件超 ~800 行，S4 开批时允许 plugin/src/gui/ 加新 gcc 源文件 + CMakeLists +N 行（届时属白名单，需预先申报）|
 | F-3 | 四旋钮固定盯默认 CC1/11/2/4，**若工程用非默认 setMapping 则不跟随** | owner 待验项（docs/07 §11.4 已标）；MVP 不做跟随；若你 FL 用 CH 题 setMapping 请报 |
 | F-4 | U1 定案（embedded）已入 §16 | 关 |
+
+| F-5 | **S2 排空回调的 LogLine 文件写入在音频线程**（cap 64 条、纯诊断）——终审⚠不阻塞 | **S3 派发必修**：音频线程只置计数器，LogLine 移主线程（WM_TIMER/事件驱动 flush）；判据 = 音频线程代码零文件 I/O |
