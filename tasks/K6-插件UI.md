@@ -74,3 +74,11 @@
 
 
 **⇒ S1-GUI 尖峰批立刻派发**；S1-VST3（wrapper）批随后。owner 可随时否决任一条（主流水线照转）。
+
+---
+
+## 16. U1 定案（owner FL 实测，2026-10-16）
+
+- **实测结果：窗口嵌在 FL 的插件面板内部（embedded）**——`set_parent` 被调用，`WS_CHILD+SetParent` 形态在 FL/Fruity Wrapper 上成立。
+- 判定含义：S2 控件批按**嵌入形态**设计（随面板尺寸工作、无独立标题栏）；C 外部面板兜底**降为纯备档**。
+- 定案去处：docs/07 §11.3 附定案行；codewise D126 记"U1=embedded 定案"（v35）。
