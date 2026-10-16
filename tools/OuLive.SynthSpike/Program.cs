@@ -127,6 +127,18 @@ internal sealed class Options {
     /// <summary>`--k3b-step "wav,fromFrame,toFrame"` ×2：morph 窗谱步进对照（B3）。</summary>
     public string? K3bStepA, K3bStepB;
 
+    // ---------------- K3bp-2（修复轮 · 阶段一离线复现仪器）
+    /// <summary>`--k3bp-repro "aliasA:toneA,aliasB:toneB"`：A#→清音谷→G# 两音链离线复现（引擎实时接续同口径）。</summary>
+    public string? K3bpNotes;
+    /// <summary>`--k3bp-ms <ms>`：两音符长度（默认 800）。</summary>
+    public double K3bpMs = 800;
+    /// <summary>`--k3bp-preroll-frames <N>`：V88 预卷帧数（默认 6，与引擎 `OULIVE_PREROLL_MS=60` 缺省同口径）。</summary>
+    public int K3bpPrerollFrames = 6;
+    /// <summary>`--k3bp-window-ms <ms>`：morph 窗地板（默认 80 = K3b-3 定案 T12-160 = 8 帧）。</summary>
+    public double K3bpWindowMs = 80.0;
+    /// <summary>`--k3bp-cons-ms <ms>`：覆盖**音符 B** 的 oto `consonant`（HeadMap 用）；&lt;0 = 用音源原值。</summary>
+    public double K3bpConsMs = -1;
+
     // ---------------- R11（K4 · 真机双路一致性）：一次性音频格式转换入口（工具侧，只读复用 WavReader）
     /// <summary>`--convert-stereo &lt;in&gt; &lt;out&gt;`：正规 RIFF walk 读入（JUNK/fact 等前缀块 + 立体声逐帧平均），
     /// 写 **mono float32**。用于把所有者 FL 真机录音（stereo float32）转成与离线素材同口径的 mono 素材。
@@ -185,6 +197,7 @@ public static class Program {
         // K3b：morph 窗步进对照（只读两段 wav）与微型宿主（真引擎进程）——都不需要尖峰上下文。
         if (_opt.K3bStepA != null) return ReportK3b.Step(root, _opt.K3bStepA, _opt.K3bStepB!);
         if (_opt.K3bLive) return RunK3bLive(root);
+        if (_opt.K3bpNotes != null) return ReportK3bp.Repro(root);
 
         if (_opt.ListAliases) {
             string dir0 = ResolveVoicebankDir(root);
@@ -355,6 +368,12 @@ public static class Program {
                 case "--k3b-live-synthk": o.K3bLiveSynthK = Value("--k3b-live-synthk") ?? "new"; break;
                 case "--k3b-live-mov-window-ms": o.K3bLiveMovWindowMs = double.Parse(Value("--k3b-live-mov-window-ms") ?? "0"); break;
                 case "--k3b-live-long-release-ms": o.K3bLiveLongReleaseMs = double.Parse(Value("--k3b-live-long-release-ms") ?? "0"); break;
+                case "--k3bp-repro": o.K3bpNotes = Value("--k3bp-repro"); break;
+                case "--k3bp-notes": o.K3bpNotes = Value("--k3bp-notes"); break;
+                case "--k3bp-ms": o.K3bpMs = double.Parse(Value("--k3bp-ms") ?? "800"); break;
+                case "--k3bp-preroll-frames": o.K3bpPrerollFrames = int.Parse(Value("--k3bp-preroll-frames") ?? "6"); break;
+                case "--k3bp-window-ms": o.K3bpWindowMs = double.Parse(Value("--k3bp-window-ms") ?? "80"); break;
+                case "--k3bp-cons-ms": o.K3bpConsMs = double.Parse(Value("--k3bp-cons-ms") ?? "-1"); break;
                 case "--k3b-step": {
                     int at0 = Array.IndexOf(args, "--k3b-step");
                     if (args.Length < at0 + 3) throw new ArgumentException("--k3b-step 需要两个参数：\"<wav>,<from>,<to>\" ×2");
@@ -377,7 +396,7 @@ public static class Program {
         }
         if (!o.Help && !o.Report && !o.ListAliases && !o.K1Report && !o.K1Ab && !o.K1Stats && !o.K1Ladder && !o.K1cProbe
             && !o.K1cContinuity && !o.K2Report && !o.K2Ab && !o.K3DriverSelfTest && !o.K3bReport && !o.K3bLive
-            && o.Legato == null && o.ConvertStereoIn == null && o.K3bStepA == null) {
+            && o.Legato == null && o.ConvertStereoIn == null && o.K3bStepA == null && o.K3bpNotes == null) {
             if (o.Synth is not ("classic" or "pulse" or "harmonic")) {
                 throw new ArgumentException("必须指定 --synth {classic,pulse,harmonic}");
             }
@@ -456,6 +475,10 @@ public static class Program {
               --k3b-live-mov-window-ms <ms>              morph 窗长地板（窗 = max(oto overlap, ms)）；不传 = 引擎缺省 80 ms = 8 帧（K3b-3 定案）；0 = 关回 oto
               --k3b-live-long-release-ms <ms>            接续源 prev 凸形释放；不传 = 引擎缺省 160 ms 凸形（K3b-3 定案）；0 = 关回 83 ms 线性
           --k3b-step "wav,from,to" "wav,from,to"    K3b/B3：morph 窗谱步进对照（K2 裁K2-3 口径）
+          --k3bp-repro "aliasA:toneA,aliasB:toneB"  K3bp-2：A#→清音谷→G# 两音链**离线复现**（build=BuildChain，核=harmonic+ampSqrt，窗=80ms）
+              --k3bp-ms <ms>             两音符长度（默认 800）
+              --k3bp-preroll-frames <N>  预卷帧数（默认 6 = 引擎 OULIVE_PREROLL_MS 缺省）
+              --k3bp-window-ms <ms>      morph 窗地板（默认 80 = T12-160 = 8 帧）
           --convert-stereo <in> <out>  R11：正规 RIFF walk 读入（JUNK/fact 前缀块 + 立体声平均）→ 写 mono float32
           --k1-ladder-alt-voicebank <dir>   爬梯报告一并测量的第二音源目录（默认不测）
           --k1-ladder-alt-lyric <别名>      第二音源别名

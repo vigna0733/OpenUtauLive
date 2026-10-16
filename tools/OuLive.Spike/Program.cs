@@ -82,6 +82,12 @@ public static class Program {
         if (args.Contains("--diff-envelope")) {
             return DiffEnvelope(args);
         }
+        if (args.Contains("--periodicity-frames")) {
+            return AnalyzePeriodicityFrames(args);
+        }
+        if (args.Contains("--pitch-frames")) {
+            return AnalyzePitchFrames(args);
+        }
         if (args.Contains("--periodicity")) {
             return AnalyzePeriodicity(args);
         }
@@ -998,6 +1004,117 @@ public static class Program {
             Console.WriteLine($"  [{label}] 逐帧变化 均值 {mean:F5}／σ {sd:F5}／阈值 {threshold:F5}" +
                               $"  尖峰 {hits.Count} 处{gaps}");
         }
+    }
+
+    // ---------------------------------------------------------------- 周期事件逐帧定位（K3bp 只增读法）
+
+    /// <summary>
+    /// **周期事件的逐帧时间戳**：`--periodicity` 只给"尖峰 N 处 + 间距串"，不给尖峰落在哪一帧；
+    /// 本命令用**完全相同的帧长/RMS/ZCR/跳变定义与同一 3σ 判据**，把每个尖峰的**帧号 → 时间 / 幅值 / Δ帧**
+    /// 逐条列出（只增读法，不改 `--periodicity` 的任何行为）。
+    /// 帧号定义：flux[i] = |x[i+1] − x[i]| ⇒ 变化落入帧号 i+1（即"新值所在的帧"）；时间 = 帧号 × 帧长。
+    /// 用法：--periodicity-frames &lt;wav&gt; [--frames 10]
+    /// </summary>
+    static int AnalyzePeriodicityFrames(string[] args) {
+        int at = Array.IndexOf(args, "--periodicity-frames");
+        var (samples, rate) = WavReader.Read(args[at + 1]);
+        double frameMs = ArgValue(args, "--frames", 10.0);
+        int win = Math.Max(32, (int)(rate * frameMs / 1000.0));
+        int frames = samples.Length / win;
+        if (frames < 16) {
+            Console.Error.WriteLine("音频太短");
+            return 1;
+        }
+        var rms = new double[frames];
+        var zcr = new double[frames];
+        var jump = new double[frames];
+        for (int f = 0; f < frames; f++) {
+            int start = f * win;
+            double sum = 0;
+            int crossings = 0;
+            double maxJump = 0;
+            double prev = samples[start];
+            for (int i = 0; i < win; i++) {
+                double v = samples[start + i];
+                sum += v * v;
+                if ((v >= 0) != (prev >= 0)) crossings++;
+                double d = Math.Abs(v - prev);
+                if (d > maxJump) maxJump = d;
+                prev = v;
+            }
+            rms[f] = Math.Sqrt(sum / win);
+            zcr[f] = (double)crossings / win;
+            jump[f] = maxJump;
+        }
+        Console.WriteLine($"== 周期事件逐帧定位：{Path.GetFileName(args[at + 1])} ==");
+        Console.WriteLine($"  采样率 {rate} Hz，帧长 {frameMs:F0} ms，共 {frames} 帧（{frames * frameMs / 1000:F3} s）");
+        Console.WriteLine($"  帧号定义 = 变化落入的帧（flux[i]=|x[i+1]−x[i]| ⇒ 帧号 i+1）；时间 = 帧号 × {frameMs:F0} ms");
+        PrintSpikeFrames("RMS", rms, frameMs);
+        PrintSpikeFrames("零交叉率", zcr, frameMs);
+        PrintSpikeFrames("逐样本跳变", jump, frameMs);
+        return 0;
+
+        // 与 --periodicity 内的 ReportSpikes 同一套 3σ 判据（此处独立重算，用于逐条打印）
+        void PrintSpikeFrames(string label, double[] series, double ms) {
+            var flux = new double[series.Length - 1];
+            for (int i = 1; i < series.Length; i++) flux[i - 1] = Math.Abs(series[i] - series[i - 1]);
+            double mean = flux.Average();
+            double sd = Math.Sqrt(flux.Select(v => (v - mean) * (v - mean)).Average());
+            double threshold = mean + 3 * sd;
+            var hits = new List<int>();
+            for (int i = 0; i < flux.Length; i++) {
+                if (flux[i] > threshold) hits.Add(i);
+            }
+            Console.WriteLine();
+            Console.WriteLine($"  [{label}] 逐帧变化 均值 {mean:F5}／σ {sd:F5}／阈值 {threshold:F5}  尖峰 {hits.Count} 处");
+            Console.WriteLine($"    {"#",4}  {"帧号",6}  {"时间s",9}  {"幅值",10}  {"跳变Δ",10}  {"Δ帧",5}");
+            int prevFrame = -1;
+            for (int k = 0; k < hits.Count; k++) {
+                int frame = hits[k] + 1;                       // 变化落入的帧（新值所在帧）
+                double time = frame * ms / 1000.0;
+                double value = series[frame];
+                double delta = Math.Abs(series[frame] - series[frame - 1]);
+                string gap = prevFrame >= 0 ? (frame - prevFrame).ToString() : "-";
+                Console.WriteLine($"    {k + 1,4}  {frame,6}  {time,9:F3}  {value,10:F5}  {delta,10:F5}  {gap,5}");
+                prevFrame = frame;
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- 逐帧 f0 轨迹（K3bp 只增读法）
+
+    /// <summary>
+    /// **逐帧 f0 轨迹**：把 worldline 分析出的 f0 按帧列出（帧号 → 时间 / f0 / 音名 / 相邻有声帧音分差），
+    /// 供"音高台阶与爆音尖峰的时间对照"。只增读法，不动任何既有命令与参数默认值。
+    /// 用法：--pitch-frames &lt;wav&gt; [--from 秒] [--to 秒]
+    /// </summary>
+    static int AnalyzePitchFrames(string[] args) {
+        int at = Array.IndexOf(args, "--pitch-frames");
+        var (samples, rate) = WavReader.Read(args[at + 1]);
+        var cfg = RenderConfig.ForSampleRate(rate);
+        Worldline.Analyze(cfg, samples, out var f0, out _, out _);
+        double from = ArgValue(args, "--from", 0.0);
+        double to = ArgValue(args, "--to", double.MaxValue);
+        Console.WriteLine($"== 逐帧 f0 轨迹：{Path.GetFileName(args[at + 1])} ==");
+        Console.WriteLine($"  {rate} Hz，帧长 {cfg.FrameMs:F2} ms，共 {f0.Length} 帧（{f0.Length * cfg.FrameMs / 1000:F3} s）" +
+                          $"；列出 [{from:F3}, {to:F3}] s");
+        Console.WriteLine($"    {"帧号",6}  {"时间s",9}  {"f0Hz",9}  {"音名",7}  {"相对上帧音分",10}");
+        double prev = -1;
+        for (int i = 0; i < f0.Length; i++) {
+            double t = i * cfg.FrameMs / 1000.0;
+            double v = f0[i];
+            if (t < from || t > to) {
+                if (v > 0) prev = v;
+                continue;
+            }
+            string cents = "-";
+            double tone = 12 * Math.Log2(Math.Max(1e-9, v) / 440.0) + 69;
+            string name = v > 0 ? $"{Voicebank.NoteName((int)Math.Round(tone))}({tone:F2})" : "—";
+            if (v > 0 && prev > 0) cents = (1200 * Math.Log2(v / prev)).ToString("F1");
+            Console.WriteLine($"    {i,6}  {t,9:F3}  {v,9:F2}  {name,7}  {cents,10}");
+            if (v > 0) prev = v;
+        }
+        return 0;
     }
 
     // ---------------------------------------------------------------- 音符段分析（三家族判别）

@@ -300,7 +300,9 @@ public sealed class Transition {
             var pa = prev[pi];
             var nb = next[ni];
             long rowAt = (long)j * spSize;
-            ComposeFrame(plan, j, pa.Sp.Span, pa.Ap, nb.Sp.Span, nb.Ap, _c.GlideCents, _c.GlideCycles,
+            // K3bp-2：三处源头 f0 —— 前音帧 pa.F0、后音**频谱源**帧 nb.F0、后音**被窗替换**帧 next[j].F0。
+            ComposeFrame(plan, j, pa.Sp.Span, pa.Ap, pa.F0, nb.Sp.Span, nb.Ap, nb.F0, next[j].F0,
+                _c.GlideCents, _c.GlideCycles,
                 pool.AsSpan((int)rowAt, spSize), out double f0, out double ap);
             var fr = new PFrame {
                 F0 = f0, Ap = Math.Clamp(ap, 0.0, _c.ApCeiling), FrameIndex = 0,
@@ -338,16 +340,39 @@ public sealed class Transition {
     /// **单个 morph 帧的特征合成**（<see cref="Morph"/> 与实时接续共用的唯一实现，K3b）：
     /// `sp = (1−c)·sa + c·sb`（线性**功率**域）、`f0 = f0_prev·2^(Δ·s/1200)`（+ 装饰弯）、`ap = (1−c)·apA + c·apB`。
     /// 调用方负责钳位 ap（<see cref="TransConfig.ApCeiling"/>）与帧序号重编。
+    ///
+    /// **K3bp-2 · 清音帧守卫（类别守卫，D100 现场修复）** —— 本方法对**帧的浊/清声明**做一次守卫：
+    ///   · 三个 f0 入参 = 该 morph 帧的三处**形态源头** f0：
+    ///     <paramref name="f0Prev"/>（前音源帧）、<paramref name="f0NextMap"/>（后音头**频谱源**帧，= <c>HeadMap[j]</c>）、
+    ///     <paramref name="f0NextPos"/>（后音**被本窗替换的那一帧**，= <c>next[j]</c>；实时 = 本音符输出帧 <c>j</c> 的 f0）；
+    ///   · 规则：**三处都 voiced（f0 &gt; <see cref="SynthConstants.VoicedF0Floor"/>）才把本帧声明为浊音**
+    ///     （输出滑音曲线 f0，走谐波/浊音 road）；**任一为 unvoiced（f0 ≤ 该地板 = 清音谷/清辅音）⇒ 本帧
+    ///     输出 f0 = 0（走清音/噪声 road）**，即 **不被声明为浊音帧**；
+    ///   · 语义动机（K3bp 现场 D100）：morph 窗原来对窗内每帧都发布"滑音浊音 f0"（恒 &gt;0），于是
+    ///     ① 把以清辅音/清音谷为主的混合帧（sp 摩擦、ap 高）**声明成浊音**——核的噪声路功率
+    ///     ∝ `ap/(1−ap)·谐波功率`，对"声明浊音 + 高 ap"帧以大增益激励噪声；
+    ///     ② `HeadMap` 在辅音段长于窗（`ca &gt; W`）时会把窗尾几帧**重采样到后音的浊元音**，
+    ///     而窗后紧接着的**本体帧 j=W 仍是清音** ⇒ 人为造出"浊→清"交界；核的 R2 斜坡会拿上一浊帧的
+    ///     `_raw`谐波功率 × `ap/(1−ap)`（ap≈0.99 ⇒ ×99）激励噪声 ⇒ ~10 kHz 宽频爆音。
+    ///     加入 <paramref name="f0NextPos"/> 条件后，被窗替换的清音帧一律随本帧走清音路，于是
+    ///     **窗尾与本体首帧的清/浊一致**，交界消失。
+    ///   · 与 K1c/K3b **清→浊邻接 2 帧斜坡**的关系：输出 f0=0 的帧在核里走既有的 unvoiced 路径，
+    ///     核的 R2 双向 2 帧幅值斜坡语义**原样保留**（本守卫不改核、不改窗长/释出/LEGATO 缺省）。
     /// </summary>
-    public static void ComposeFrame(MorphPlan plan, int j, ReadOnlySpan<float> sa, double apA,
-            ReadOnlySpan<float> sb, double apB, double glideCents, double glideCycles,
+    public static void ComposeFrame(MorphPlan plan, int j, ReadOnlySpan<float> sa, double apA, double f0Prev,
+            ReadOnlySpan<float> sb, double apB, double f0NextMap, double f0NextPos, double glideCents, double glideCycles,
             Span<float> dst, out double f0, out double ap) {
         double c = plan.Cross[j];
         for (int b = 0; b < dst.Length; b++) dst[b] = (float)((1 - c) * sa[b] + c * sb[b]);
         double s = plan.Shape[j];
         double f0base = plan.Delta == 0 ? plan.F0Prev : plan.F0Prev * Math.Pow(2, plan.Delta * s / 1200.0);
-        f0 = glideCents == 0 ? f0base
+        double voicedF0 = glideCents == 0 ? f0base
             : f0base * Math.Pow(2, glideCents * DecorShape(plan.U[j], glideCycles) / 1200.0);
+        // **K3bp-2 清音帧守卫**：三处源头都 voiced 才声明浊音；任一 unvoiced ⇒ f0=0（走清音/噪声 road）。
+        bool allVoiced = f0Prev > SynthConstants.VoicedF0Floor
+                         && f0NextMap > SynthConstants.VoicedF0Floor
+                         && f0NextPos > SynthConstants.VoicedF0Floor;
+        f0 = allVoiced ? voicedF0 : 0.0;
         ap = (1 - c) * apA + c * apB;
     }
 

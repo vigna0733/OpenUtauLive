@@ -908,9 +908,12 @@ public sealed class NoteRenderer {
         int ni = Math.Clamp(plan.Head[frameIndex], 0, Math.Max(0, Frames - 1));
         FillRawInto(ni, _ctF0, _ctSpD, _ctApD, _ctSpF, out double nextAp);
         long toff = (long)frameIndex * spSize;
+        // **K3bp-2**：三处源头 f0 一并传入 ⇒ ComposeFrame 的清音帧守卫生效（任一 unvoiced ⇒ 本 morph 帧
+        // 不声明浊音）：前音尾帧 f0 / 后音**频谱源**帧（HeadMap）f0 / 后音**被本窗替换**帧（= 本音符输出帧
+        // frameIndex）的 f0 —— 最后一项保证"窗尾与本体首帧"的清/浊一致（消掉人为浊→清交界）。
         Transition.ComposeFrame(plan, frameIndex,
-            new ReadOnlySpan<float>(_contSp, (int)toff, spSize), _contAp[frameIndex],
-            new ReadOnlySpan<float>(_ctSpF), nextAp,
+            new ReadOnlySpan<float>(_contSp, (int)toff, spSize), _contAp[frameIndex], _contTailF0[frameIndex],
+            new ReadOnlySpan<float>(_ctSpF), nextAp, _ctF0[0], F0At(frameIndex),
             _contTrans!.Config.GlideCents, _contTrans.Config.GlideCycles,
             new Span<float>(_nfSpF), out double f0, out double ap);
         _nfFrame.F0 = f0;

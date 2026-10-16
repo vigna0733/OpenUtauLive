@@ -3388,3 +3388,35 @@ B4-T1 `artifacts\k3bx\run-b4t1.ps1`；窗内量 `--k3b-step`（`artifacts\k3bx\s
 
 **命令 / 产物**：B4 缺省矩阵 `powershell -File artifacts\k3b3\run-b4-default.ps1`；B1 `dotnet run --project tools\OuLive.SynthSpike -c Release --no-build -- --voicebank testdata\synth-voicebank --lyric a --synth harmonic --k3b-report`；B2/legato/pulse 命令见 `artifacts\k3b3-report.md` §4；classic 锚 `--render-range … --note 55:200:1500`。
 产物 `artifacts\k3b3\{b1-report,classic-anchor,reg-abi,reg-crosslang,reg-selftest-*,b4-default,b4-*.txt,recipe-and-trace.txt}` + `artifacts\k3b3-report.md`。
+
+---
+
+## V113 · K3bp-2 修复轮：实时连音 morph 窗**清音帧守卫**（类别守卫，D100）——修复"A#→G# 衔接爆音"
+
+**依据**：`tasks/K3b-实时连音.md`（全链）；K3bp 诊断轮 `artifacts/k3bp-report.md`（所有者 FL 实测爆音定位：14.560 s / 帧 1456，RMS 0.194（+9.8 dB），跳变 0.735（26×），~10 kHz 宽频，落在恰好 8 帧 = morph 窗 W 的"清音谷"内第 6 帧）。**本轮 = 修复**（基线 HEAD **`8bb336e`**）。主报告 `artifacts/k3bp2-report.md`、原始输出 `artifacts\k3bp2\*`。
+
+**阶段一 · 离线复现（成功）**：新增只读仪器 `--k3bp-repro "aliasA:toneA,aliasB:toneB"`（`tools/OuLive.SynthSpike/ReportK3bp.cs`，K3b 同口径：`NoteRenderer`→`SourceWindow`→`Transition.BuildChain`；核 harmonic + ampSqrt=true；窗地板 80 ms = W8）。场景 **A#4 466 Hz → す（清辅音头）→ G#4 415 Hz**：
+
+| 复现源 | 爆音帧 | RMS（稳态） | 倍数 | 逐样本跳变 | >6 kHz 占比 |
+|---|---|---|---|---|---|
+| 真引擎实时（缺省 T12-160）`k3bp2-pre-live.wav` | f60–61 | 0.276（0.066） | **4.2×** | **1.97** | **0.90–0.96** |
+| 离线 BuildChain（预卷 12）`k3bp2-pre-su-p12.wav` | f80–81 | 0.345（0.092） | **3.7×** | **2.13** | **0.87–0.94** |
+
+⇒ **缺陷是合成级（非 FL/宿主独有）**；**单音符"す"（无接续）不爆**、**A#→さ 不爆** ⇒ 爆音需要 morph 窗制造的**人为"浊→清"邻接**（`HeadMap` 在辅音段长于窗 ca>W 时把窗尾重采样到后音**浊元音**，而窗后**本体首帧 j=W 仍清音**；核 R2 斜坡用上一浊帧 `_raw` × `ap/(1−ap)`（≈99）激励噪声）。
+
+**阶段二 · 修复（`Transition.ComposeFrame` 清音帧守卫，D100）**：`ComposeFrame` 增三处**形态源头** f0 入参——前音源帧 `f0Prev` / 后音**频谱源**帧 `f0NextMap`（`HeadMap[j]`）/ 后音**被窗替换**帧 `f0NextPos`（`next[j]`；实时 = 本音符输出帧 `j` 的 `F0At(j)`）；**三处都 voiced（>40 Hz）才声明浊音，任一 unvoiced ⇒ f0=0（走清音/噪声 road）**。`NoteRenderer.FillContinuationFrame` 同步传 `_contTailF0[frameIndex] / _ctF0[0] / F0At(frameIndex)`。**kernels/Dsp/窗长/释出/LEGATO 缺省/classic 全不动**。
+
+**阶段二 · 复验（爆音消失，无新异常）**：爆音帧 RMS realtime **0.276 → 0.083**（1.28× 中位）、离线 **0.345 → 0.116**（1.15×）；逐样本跳变 **1.97 → 0.042** / **2.13 → 0.074**；窗/体交界单调平滑。声片段对照 `artifacts/k3bp2-pop-{before,fixed}.wav`（真引擎实时）、`artifacts/k3bp2-repro-{before,fixed}.wav`（离线）。
+
+**阶段三 · 回归（全绿）**：
+- **B1 8/8 逐位不变**（`--k3b-report`）：8 条 sha 逐字 == K3b/V112 记录（`46d2981a…`/`2b9fd183…`/`696037ea…`/`70756b5d…`/`d009e813…`/`0648d8b0…`/`a2aeec58…`/`f600df3b…`），首 morph 窗 **W 未变**；**B1b** 引擎侧接续帧 == 离线 morph 帧 **0.0/0.0/0 bin**。**构造原因**：B1/B2 素材（`--lyric a`）全浊 ⇒ 守卫恒不触发。
+- **B2 单音符锚不变**：`b2159cc8…63fa`（off）/`1de29ce4…c628`（d0.6）/`17e20a08…df26`（d4）/pulse `aa95c843…7918`；legato off `5c62fc07…1748`、d4 `ef95fffb…c852`；`--assert-equal` / `--assert-reset`（`342fca46…`）逐位。
+- **classic 锚不变**：wav16 data 样本字节 `ecd3baeed3a0cc4dfa92a586650cc5ed8e9f8e4458b22133bb6e64fc59f5301b` == HEAD。
+- **B4 缺省矩阵**（`artifacts\k3bp2\run-b4-default.ps1` → `artifacts\k3bp2\b4-default.txt`）：块 512/1024/4096 × 前瞻 0/30 **6/6 全 0 欠载 / 0 边界跳变 / 接续=1**；退化路线（retrigger/pitch+20/cc123/locate/keyswitch）0 欠载；classic 支 接续=0。
+- **R10 回归四连**：`dotnet build` 0 错误；`verify-abi` **25 项全过**；engine `--selftest` classic 欠载 0、new realtime 512/1024/4096 欠载 **0×3**（全"自检通过"）；`cross-lang-check` 通过（`artifacts\k3bp2\reg-*.txt`）。
+- **红线**：`git diff HEAD -- shared/ plugin/ docs/10 docs/11` 空；`HarmonicKernel.cs`/`PulseKernel.cs`/`Dsp.cs`/`Modulator.cs`/`SynthKernel.cs` 零 diff。
+
+**B5 ✓（只加）**：偏差表 **v23 → v24（D100）**：
+**D100** 实时连音 morph 窗**清音帧守卫（类别守卫）**：`Transition.ComposeFrame` 三处源头 f0 判据——**任一为 unvoiced（≤40 Hz）⇒ morph 帧不声明浊音（f0=0）**；修复 K3bp 现场"morph 窗把清辅音头（+ 被窗替换的清音帧）声明为浊音帧 ⇒ 核噪声路以大增益爆 ~10 kHz"的衔接爆音。**不改** kernels/Dsp/窗长/释出/LEGATO 缺省/classic；离线只影响**含 f0=0 帧的 morph 窗**（B1/B2 素材全浊 ⇒ 逐位不变，实测）。**与派发文本的必要收紧**：文本"两端"版本（前音 + HeadMap 频谱源）**不能消除**复现爆音 ⇒ 增**第三处源头（后音被窗替换帧 next[j] / 实时 `F0At(j)`）**，使"窗尾与本体首帧清/浊一致"（实测坐实）。**D97–D99 在 v23 保留、一字不动**。
+
+**命令 / 产物**：复现见 `artifacts\k3bp2-report.md` §2.4；B1 `--k3b-report`；B4 `artifacts\k3bp2\run-b4-default.ps1`；B2 `artifacts\k3bp2-b2-anchors.txt`；classic 锚 `--render-range … --note 55:200:1500`。产物 `artifacts\k3bp2-*.wav`、`artifacts\k3bp2\*`、`artifacts\k3bp2-report.md`；`artifacts/fl-deploy/` 已整体刷新（sha 见报告 §6）。
