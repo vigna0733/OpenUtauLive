@@ -251,3 +251,12 @@
 - **网络事实**：本机 `github.com` git clone 被阻断，`codeload.github.com` 可达 ⇒ FetchContent 用 **tag tarball + SHA256**（同一 tag，可复现）。依赖未入库（`plugin/build/{_deps,third_party}`，gitignored）。
 - **owner 真机步骤**：`docs/07` **§12.3（REAPER 双态四查）/ §12.4（存工程重开）/ §12.5（Ableton VST3）**；失效演练 §12.6。
 - **NEXT**：owner REAPER/Ableton 实测一屏 → 多 DAW 矩阵（FL + REAPER + Ableton）→ thick 自包含评估（Q15，独立批）。
+
+---
+
+## 28. S1c 终裁定案（2026-10-18）
+
+- **终审 ✅（S1c 关单）——K6 机器侧全线绿**：七批 S1/S2/S2b/S2c-0/S3/S4/S1c 全部入库+终审毕（V123–V129 各就位）。
+- 终审四条文档订正已落档（①指纹表述收紧 ②warm 基线 190 ③装卸逐轮改指向源码 ④F-13 补登 FetchContent_Populate 弃用警告）。
+- **K6 正式闭环只差 owner 真机四查 + 整跑终裁**：① REAPER 双态四查 ② Ableton/Studio One VST3 装 ③ 点选+FL Link ④ 失效演练——步骤 §12.3/§12.5/§11.8.1/§11.6.4。
+- 留答：F-12（上游缺口两路线：上游 PR / 独立补行批——测完终裁一起答）；Q15 thick 自包含... 评估留独立批。

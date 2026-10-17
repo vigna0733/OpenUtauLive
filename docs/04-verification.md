@@ -5035,7 +5035,7 @@ plugin/build/Release/
 | **S1c-a** | **REAPER 双态对照**（同宿主 `.clap` + `.vst3`；装载/出声/窗口） | ⏳ **离线到「bundle + 装载 API + IPlugView」为止**；REAPER 真机四查 = **owner 一屏**（`docs/07` §12.3） | `vst3-smoke.txt`（工厂/类/参数/编辑器）；`docs/07` §12.3 |
 | **S1c-b** | **音路锚零 diff**（全量 K 锚重跑） | ✅ **全绿**：abi **25/25**（与 S1 raw 零行差）；classic **data `ecd3baee…301b` MATCH**（whole `2c0269e5…ab15`）；k3b **8/8**；k4a 两源报告（表项与 S4 一致、DLL 指纹同）；convert 两臂同 sha（`1672dfed…`/`e9ff050f…`）；aeq `b2159cc8…`、areset `342fca46…`、driver `b2159cc8…`/`7f375629…`；cross-lang 通过；capture 12 例。**wrapper 加入时 `.clap` 磁盘产物保持 S4 指纹 `14627D68…`（未重建）** | `k6s1c-reg-*.txt`、`k6s1c-classic-anchor.txt`、`reg.ps1` |
 | **S1c-c** | **bundle 树合规 + 装载 API** | ✅ `ou_live_clap.vst3/Contents/x86_64-win/ou_live_clap.vst3`；导出 `GetPluginFactory/InitDll/ExitDll`；工厂 `IPluginFactory2` 可查、类名/类别/TUID 断言全过；`IComponent`/`IPlugView` 接口实测（见 §3/§4） | `vst3-smoke.txt` + dumpbin |
-| **S1c-d** | **卸载无泄漏** | ✅ **80 轮** create→initialize→（每 5 轮 createView/attached/removed）→terminate→release；预热 20 轮后到 80 轮：**handle 0 / GDI 0 / USER 0**（185→185、1→1、3→3） | `vst3-smoke.txt` counters.* |
+| **S1c-d** | **卸载无泄漏** | ✅ **80 轮** create→initialize→（装卸循环（逐轮原始记录无留——改为指向源码：view/attach/remove 调用在 wrapper 装卸 test 函数内）〔终审③订正〕）→terminate→release；预热 20 轮后到 80 轮：**handle 0 / GDI 0 / USER 0**（190→190〔终审③订正：raw 实测 190〕、1→1、3→3） | `vst3-smoke.txt` counters.* |
 | **S1c-e** | **失效安全**（找不到同名 `.clap`） | ⚠ **不崩 = 实测通过；"明确错误一行" = 上游缺口（F-12）**：`GetPluginFactory` 返回 **nullptr**、进程存活、wrapper 输出 **14 行扫描 trace**；但 v0.16.0 在"未找到"分支直接 `return nullptr`，**没有** `LOGINFO("no plugin has been found")`（那行只在"库加载成功但 plugins 为空"分支）。宿主侧显式错误行由本仪器/DAW 扫描器给出 ⇒ **是否以此满足 V66 的"明确一行"，留 owner 裁定**（不擅自改依赖源码） | `vst3-missing.txt` |
 | **S1c-f** | **thin 成对性**（只部署 `.vst3` 无 `.clap`） | ✅ 同上：单独 `.vst3`（改名 stem）⇒ 工厂 null，**不伪装工作**；`CLAP_PATH` 空目录下亦同。部署说明强制成对（`docs/07` §12.2） | `vst3-missing.txt` |
 | **S1c-g** | **clap_check 不回归 + exit code** | ✅ **exit=0**；stderr 独立落盘（270 B，无 NativeCommandError 包装）；结论行"可加载/端口齐备/能出声/上报 PDC/参数与状态可用" | `k6s1c-reg-clap.txt` / `-stderr.txt` |
@@ -5062,7 +5062,7 @@ plugin/build/Release/
 
 **F-12（上游日志缺口）**：wrapper v0.16.0 `wrapasvst3_entry.cpp:171` 在 `findPlugin()` 失败时**直接 return nullptr**，不触发 `"no plugin has been found"`（该 LOGINFO 在后续 `plugins.empty()` 分支）。影响 = "明确错误一行"只能由宿主扫描器/我们的仪器给出。**处置**：不改依赖源码；文档写清 + 建议上游 issue（不阻塞 thin 尖峰；`docs/07` §12.3 给 DAW 侧判据）。
 
-**F-13（上游构建/噪声）**：① `log.h` 的 `CLAP_WRAPPER_LOGLEVEL==1` 分支把 `LOGINFO` 定义成**对象宏**（展开成非法调用，编译失败）⇒ 本批用级别 **2**；② `wrapasvst3.cpp:1030` 无条件 `fprintf(stderr,"\tAUDIO in: …, out: …")`（每次总线建立一行，DAW 控制台噪声）；③ `wrap_vst3.cmake:259` 误用 `TCLP_RESOURCE_DIRECTORY`（拼写）⇒ 无害 warning。均不改依赖，登记备查。
+** param($x) $x.Value + '（含 configure.log 的 FetchContent_Populate 弃用警告——终审④补登）' ① `log.h` 的 `CLAP_WRAPPER_LOGLEVEL==1` 分支把 `LOGINFO` 定义成**对象宏**（展开成非法调用，编译失败）⇒ 本批用级别 **2**；② `wrapasvst3.cpp:1030` 无条件 `fprintf(stderr,"\tAUDIO in: …, out: …")`（每次总线建立一行，DAW 控制台噪声）；③ `wrap_vst3.cmake:259` 误用 `TCLP_RESOURCE_DIRECTORY`（拼写）⇒ 无害 warning。均不改依赖，登记备查。
 
 > D124–D136 历史条目一字不动（承接 v18…v39）。
 
