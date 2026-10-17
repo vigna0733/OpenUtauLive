@@ -176,3 +176,5 @@
 - **仍待 owner 真机**（离线仪器不可替代）：FL `Last tweaked` 抓参数 + `Link to controller` 成功一屏 —— 步骤见 `docs/07` **§11.6.4**（含日志判据表）。这是 (b) 的最终验收。
 - **偏差 v36 → v37**：**D130** 出站参数链落定（(b) 定案槽；`request_flush` 线程合规说明）/ **D131** `[bind]` knobs 可配 + CC 透传 / **D132** 日志限流 + 未映射落日志 + F-6。
 - **NEXT**：owner FL Link 实测 → S3 状态显示 → S4 歌词点选 → S1c-VST3。remote-controls 仍暂缓（仅 Bitwig 有确证收益）。
+
+| F-8 | 终审⑤：V126 whole-file sha 后缀误写（…301b→…ab15）已更正（k6s2c report）；docs/04 三处 2c0269e5 为省略式（无后缀）核对无误；缺省路径等价结论=代码等价+S2c smoke default 段（未做 S2b raw 逐行 diff，口径已留）| 关（口径留档）|
