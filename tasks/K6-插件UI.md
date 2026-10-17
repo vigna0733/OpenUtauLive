@@ -118,3 +118,21 @@
   - **S2c-b 绑定开放**（K5 [bind] 精神）：四旋钮 CC 号可配（外部表/扩展 [bind] 段/MIDI-learn 三方案由设计论证择一）——同时了结 F-3（跟随 setMapping 或显式覆盖）；
   - **S2c-c（仅登记不默认做）**：滑条动作上报宿主自动化（param 事件外发）——若 owner 要 FL 录自动化再立项。
 - 顺序：**S2b（外观，进行中）→ S2c（本节）→ S3 状态显示 → S4 点选 → S1c-VST3**。
+
+---
+
+## 20. MIDI 关联调查轮结论（2026-10-16/17，零代码）
+
+**owner 两症状的代码级根因（带证据）**：
+- **(b) FL Link to controller 不可用**：插件**从不向宿主上报参数事件**（`out_events`/`PARAM_GESTURE_*`/`request_flush` 全仓 0 命中）——FL 的"Last tweaked parameter"机制靠"插件通知参数变化"，我们没有出口。入站 PARAM_VALUE 反而已处理（`plugin.cpp:1415-1427`/`1804-1819`）——方向反了，不是没接。
+- **(a) 推子没反应**：CC 全转发但引擎只认 1/11/2/4（+CC20 歌词），其它号**静默丢弃**；且 CC 日志是**进程级前 16 条额度**，耗尽后误判"CC 没到"（诊断盲点，不是真没日志）。
+- **意外惊喜**：**S2c-a 视觉跟随其实已在 HEAD 落地**（RefreshAllKnobs + 120ms WM_TIMER）——owner 还没实测到它是因为 (a) 未映射号 + (b) 无出站链；改列"待 owner 验收"。
+
+**业界方案对照**：①宿主参数链（缺出站半边）②remote-controls（仅 Bitwig 证实支持）③插件内 MIDI-learn（Surge XT 式右键）④FL Wrapper 128 CC 桥（**今天就能用**的零改码兜底）。wrapper VST3 不能替代出站上报。
+
+**S2c 重排（按调查结论）**：
+- **S2c-0（P0）**：出站参数链（UI/CC 动作 → PARAM_VALUE + gesture + request_flush）+ get_value 同步 + 参数→UI 跟随验收 = **同时了结 (a)(b)**；
+- **S2c-d**：CC 日志去额度/限流 + 未映射 CC 号落日志（终结诊断盲点）；
+- **S2c-b2**：`[bind]` 在插件侧已解析零生效（plugin.cpp:526-529）→ 直接接线（CC 号可配，了结 F-3）；
+- remote-controls 暂缓（仅 Bitwig 有收益）；S2c-c（自动化上报）并入 S2c-0。
+- **owner 今天可用**：FL Wrapper 的 128 个"MIDI CC"参数桥接任意推子 → CC1/11/2/4（报告 §5 步骤）。
