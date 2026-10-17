@@ -148,3 +148,11 @@
 
 | F-6 | **无 GUI 场景 F-5 日志环只在 deactivate 排空**（满 256 条后诊断丢弃；S2 之前无此题） | S2c-0 派发带：activate 或事件驱动补排空点（或报告写明上限语义）；"无锁无分配"措辞对 CRT 收紧 |
 | F-7 | S2b 终审④⑤：GDI"欠报"断言撤回（改为删后计数稳定非泄漏；raw gdi_probe4-rerun.txt 入档）+ docs/04 :70→:105 行号更正 | 已办（6368bd2 后续更正 commit）；commit message 交`\n`笔误不重写历史、口头在案 |
+
+---
+
+## 22. S2b 外观复判 + S2c-a 验收（owner，2026-10-18）
+
+- **owner："ui没问题，滑条在跟随了"** → **Q3 外观复判通过**（S2b 暗色三列/Segoe UI 版定案）；**S2c-a 视觉跟随通关**（硬件 CC → 屏上滑条自动跟随，RefreshAllKnobs+WM_TIMER 实弹成立）——§21 的"待 owner 复测"槽位关闭。
+- 至此 MIDI↔UI **双向闭环**：推子→引擎（§21）+ 推子→滑条显示（本轮）+ 滑条→引擎（S2 对拍）三向全通。
+- 仍开放：**S2c-0 出站参数链**（FL Link to controller/Last tweaked——(b) 根因）、S2c-b2（CC 号可配）、S2c-d（日志额度）、F-6（无 GUI 排空上限随批带）。
