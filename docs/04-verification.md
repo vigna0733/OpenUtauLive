@@ -4971,3 +4971,103 @@ GUI 主线程（宿主窗口泵）                    音频线程 process()
 `artifacts/k6s4/gui_smoke.cpp` + `build-smoke.ps1` + `run-smoke.ps1` + `shot.ps1`；raw `artifacts/k6s4/smoke.txt` / `smoke-*.log`；
 两表截图 `win-lyrics-3.png` / `win-lyrics-48.png`；K 锚 `artifacts/k6s4/reg.ps1` + raw `artifacts/k6s4/k6s4-reg-*.txt` +
 `k6s4-classic.wav`（data 锚 = `ecd3baee…301b`）；文档 `docs/07` §11.8 + 本 V128（含 **偏差表 v39**）。
+
+---
+
+## V129 ｜ K6 S1c：**clap-wrapper → VST3 thin 发行态尖峰**（跨 DAW 终局件）—— S1c 批
+
+**依据**：`tasks/K6-插件UI.md` §15-Q11（A+D；S1-GUI 通过后开 S1c）/ **Q13/Q14**（FetchContent 钉 `v0.16.0`；许可 owner 复核）/ **Q15**（thin）/ **Q16**（参数 ID + TUID 钉死）；`artifacts/k6-design-proposal.md` §8.1（wrapper 对照 / thin vs thick / bundle 树）、§8.3（S1-VST3 七条）、§8.5-U-10/U-12。基线 HEAD **`df60199`**（K6 主链关单 + S1c 派发板）。
+**落点**：`plugin/CMakeLists.txt` **只新增** `OULIVE_BUILD_VST3` 块（`ou_live_vst3` 新目标）；`plugin/src/**`、`engine/`、`shared/`、`tools/`、`scripts/`、kernels **全零 diff**。`ou_live_clap` 目标的源/链接/后缀**一行未动**（K3 P6）。
+
+### 1. 依赖接入与许可证口径（Q13/Q14）
+
+| 依赖 | 锁定 | 获取方式 | 许可证（现行文件原文） |
+|---|---|---|---|
+| `free-audio/clap-wrapper` | **tag `v0.16.0`**，commit `1cca996e96f29ab2be7ae9f8cfe532bbc92e1dd6` | FetchContent **tag tarball**（codeload）+ `URL_HASH SHA256=A82AAA53…59EA` | **MIT**：`LICENSE` 首行 `MIT License` / `Copyright (c) 2022 defiantnerd` |
+| `steinbergmedia/vst3sdk` | **tag `v3.8.0_build_66`**，commit `9fad9770f2ae8542ab1a548a68c1ad1ac690abe0` | 本机离线装配（wrapper 的 `VST3_SDK_ROOT`）；未设时回落到 wrapper 自带 CPM 下载 | **MIT**：`LICENSE.txt` `MIT License` / `Copyright (c) 2025, Steinberg Media Technologies GmbH` |
+| CLAP（wrapper 侧） | **1.2.6**（仅 wrapper 的编译头） | FetchContent tag tarball + `URL_HASH SHA256=6548B583…33B7` | MIT（CLAP 项目既有许可，未变） |
+| CLAP（插件侧） | **1.2.2**（既有，未动） | 既有 `FetchContent(clap)`（未改一行） | 未变 |
+
+- **GPL3/签协议检查：未发现**。clap-wrapper 现行 README/LICENSE = MIT；VST3 SDK 3.8.0 = MIT（旧 README 的 "GPL3 或签 VST3 许可" 是历史口径，见设计 §8.5-U-9）。⇒ **不触发 Q13 的停报条件**；owner 签收槽位仍建议按本表一屏确认（证据可复核：`plugin/build/_deps/clap_wrapper-src/LICENSE` + `plugin/build/third_party/vst3sdk/LICENSE.txt`）。
+- **网络实测**：本机 `github.com:443` / `raw.githubusercontent.com` 被阻断（git clone 失败），但 `codeload.github.com` 与 `api.github.com` 可达 ⇒ 采用 **tag tarball + SHA256**（与 git clone 同一 tag 内容，可复现性更强）；未改依赖来源为第三方镜像。
+- **CLAP 头版本分离（集成关键点）**：wrapper v0.16.0 无条件 `#include <clap/ext/draft/gain-adjustment-metering.h>`（1.2.6 才有的 draft 扩展）。**不升级插件侧 CLAP**（否则改 `ou_live_clap` 构建图/产物，违 K3 P6），改为给 wrapper 三个编译目标加 **CLAP 1.2.6 头侧车**（`BEFORE PRIVATE`，只影响 wrapper TU；CLAP 1.x ABI 向后兼容，新头可加载旧插件）。⇒ 插件 `.clap` 仍是 1.2.2 构建。
+
+### 2. thin 形态与 bundle 树（Q15；S1V-6）
+
+```text
+plugin/build/Release/
+├── ou_live_clap.clap                                  ← 既有 CLAP 目标（未动）
+└── ou_live_clap.vst3/                                 ← 新 wrapper 目标（thin）
+    └── Contents/
+        └── x86_64-win/
+            └── ou_live_clap.vst3                      ← 441 856 B（真正的 DLL）
+```
+
+- **命名 = 成对性**：wrapper 运行时 `getBinaryName() + ".clap"` 在 CLAP 搜索路径（`%CommonFiles%\CLAP`、`%LOCALAPPDATA%\Programs\Common\CLAP`、`CLAP_PATH`）找**同名** `.clap`。既有 `.clap` 叫 `ou_live_clap.clap`，故 VST3 目标名也取 `ou_live_clap`（**不改 `.clap` 文件名**，避免宿主扫出重复插件）；DAW 里显示名仍来自 CLAP 描述符 = **OpenUtauLive Singer**。
+- `moduleinfo.json` 未生成（Steinberg 文档标 optional；wrapper v0.16.0 不产）——不影响工厂读取；记为 U-12 既有口径。
+- **装载 API（模块表实测）**：DLL 导出恰为 VST3 标准三件 `GetPluginFactory` / `InitDll` / `ExitDll`（dumpbin /exports，3 functions / 3 names）。
+
+### 3. TUID 与参数 ID（Q16 / U-10；S1V 附加②）
+
+- **TUID 钉死**：`CLAP_VST3_TUID_STRING` 编译期固定 **`C9E9C573A293D543AC3C4295AB2F7D5B`**（32 hex；FUID 要求无连字符）。离线工厂断言 `getClassInfo2(0).cid` 与该值**逐字符相等**；`PClassInfo2.name="OpenUtauLive Singer"`、`category="Audio Module Class"`、`vendor="OpenUtauLive"`、`version="0.1.0"`。
+- **参数 ID 映射**：wrapper `Vst3Parameter` 用 `v.id = clapinfo->id & 0x7FFFFFFF` ⇒ 我方 CLAP id **0..4 原值直通**，实测 VST3 参数表前五项：
+
+| idx | VST3 ParamID | 标题 | 默认（归一化） | stepCount |
+|---|---|---|---|---|
+| 0 | **0** | Tension | 0.5 | 0 |
+| 1 | **1** | Breathiness | 0.5 | 0 |
+| 2 | **2** | Voicing | 1.0 | 0 |
+| 3 | **3** | Gender | 0.5 | 0 |
+| 4 | **4** | Lyric | 0.0 | 0 |
+
+- wrapper **额外生成 2 096 个 MIDI/controller 参数**（id 从 `0xB00000` 起，`stepCount=127`；总参数数 **2 101**）——这是 wrapper 的 VST3 MIDI 映射层，**不与 0..4 冲突**，也不是我方新增协议。
+- **状态流**：`IComponent::getState` 实测可写出 **1 096 B** 非空流。"存工程→重开→自动化复现"**不在离线判据内**（VST3 参数变更只有走 process/flush 参数链才进 CLAP；离线只设 controller 值不触发），**保留为 owner REAPER/Ableton 真机步骤**（`docs/07` §12.4）。
+
+### 4. GUI 桥（S2b/S4 自绘 HWND 经 IPlugView）—— U-13
+
+- wrapper `ClapAsVst3::createView("editor")` 返回 `WrappedView`（实现 `IPlugView` + `IPlugViewContentScaleSupport`）；`attached(HWND)` → `clap_plugin_gui::set_parent`（win32）→ `show`。
+- 离线实测：`createView` **非空**；`isPlatformTypeSupported(kPlatformTypeHWND)=kResultOk`；`attached(真 HWND)` **kResultOk**；`getSize` = **384×261**（宿主侧适配值；我方面板 360×240 布局未改）。⇒ **S2b/S4 的嵌入形态在 VST3 态可被 IPlugView 桥接**。
+
+### 5. 验收（S1-VST3 七条；证据全部落 `artifacts/k6s1c/`）
+
+| # | 验收项 | 结论 | 证据 |
+|---|---|---|---|
+| **S1c-a** | **REAPER 双态对照**（同宿主 `.clap` + `.vst3`；装载/出声/窗口） | ⏳ **离线到「bundle + 装载 API + IPlugView」为止**；REAPER 真机四查 = **owner 一屏**（`docs/07` §12.3） | `vst3-smoke.txt`（工厂/类/参数/编辑器）；`docs/07` §12.3 |
+| **S1c-b** | **音路锚零 diff**（全量 K 锚重跑） | ✅ **全绿**：abi **25/25**（与 S1 raw 零行差）；classic **data `ecd3baee…301b` MATCH**（whole `2c0269e5…ab15`）；k3b **8/8**；k4a 两源报告（表项与 S4 一致、DLL 指纹同）；convert 两臂同 sha（`1672dfed…`/`e9ff050f…`）；aeq `b2159cc8…`、areset `342fca46…`、driver `b2159cc8…`/`7f375629…`；cross-lang 通过；capture 12 例。**wrapper 加入时 `.clap` 磁盘产物保持 S4 指纹 `14627D68…`（未重建）** | `k6s1c-reg-*.txt`、`k6s1c-classic-anchor.txt`、`reg.ps1` |
+| **S1c-c** | **bundle 树合规 + 装载 API** | ✅ `ou_live_clap.vst3/Contents/x86_64-win/ou_live_clap.vst3`；导出 `GetPluginFactory/InitDll/ExitDll`；工厂 `IPluginFactory2` 可查、类名/类别/TUID 断言全过；`IComponent`/`IPlugView` 接口实测（见 §3/§4） | `vst3-smoke.txt` + dumpbin |
+| **S1c-d** | **卸载无泄漏** | ✅ **80 轮** create→initialize→（每 5 轮 createView/attached/removed）→terminate→release；预热 20 轮后到 80 轮：**handle 0 / GDI 0 / USER 0**（185→185、1→1、3→3） | `vst3-smoke.txt` counters.* |
+| **S1c-e** | **失效安全**（找不到同名 `.clap`） | ⚠ **不崩 = 实测通过；"明确错误一行" = 上游缺口（F-12）**：`GetPluginFactory` 返回 **nullptr**、进程存活、wrapper 输出 **14 行扫描 trace**；但 v0.16.0 在"未找到"分支直接 `return nullptr`，**没有** `LOGINFO("no plugin has been found")`（那行只在"库加载成功但 plugins 为空"分支）。宿主侧显式错误行由本仪器/DAW 扫描器给出 ⇒ **是否以此满足 V66 的"明确一行"，留 owner 裁定**（不擅自改依赖源码） | `vst3-missing.txt` |
+| **S1c-f** | **thin 成对性**（只部署 `.vst3` 无 `.clap`） | ✅ 同上：单独 `.vst3`（改名 stem）⇒ 工厂 null，**不伪装工作**；`CLAP_PATH` 空目录下亦同。部署说明强制成对（`docs/07` §12.2） | `vst3-missing.txt` |
+| **S1c-g** | **clap_check 不回归 + exit code** | ✅ **exit=0**；stderr 独立落盘（270 B，无 NativeCommandError 包装）；结论行"可加载/端口齐备/能出声/上报 PDC/参数与状态可用" | `k6s1c-reg-clap.txt` / `-stderr.txt` |
+
+> **旁证（S1V-5/S1V-7 的宿主替身）**：离线仪器就是"最小 VST3 宿主"：真实 `LoadLibrary → GetPluginFactory → createInstance → initialize → createView/attached`，并记录插件日志中的宿主身份行
+> `宿主：name=OuLive K6 S1c offline probe (CLAP-as-VST3) vendor=The CLAP Wrapper Team version=0.16.0` ⇒ wrapper 作为 CLAP host 的转译层已实弹跑通。
+
+### 6. 构建指纹（**机本标识**）
+
+| 文件 | 大小 | sha256 | 备注 |
+|---|---|---|---|
+| `plugin/build/Release/ou_live_clap.clap` | **173 568 B** | `14627D68…EB70` → 强制 clean 重建后 **`095E0A56…DA4E`** | **加入 wrapper 时未重建 = 与 S4 完全一致**；clean 重建 sha 变化属 **MSVC PE 非重建可复现（D113）**：连续两次 clean 重建得到 `AD2A6C7F…` / `095E0A56…`，大小恒 173 568 B |
+| `…/ou_live_clap.vst3/Contents/x86_64-win/ou_live_clap.vst3` | **441 856 B** | `B9F9D6A0…F3E8` | 新产物（wrapper thin） |
+| `plugin/build/Release/ou_live_clap_check.exe` | 38 400 B | `A04777D9…2339` | 随 clean 重建 |
+| wrapper / VST3 SDK | — | tarball SHA256 见 §1 | 依赖不入库（`plugin/build/_deps` + `third_party`，gitignored） |
+
+> **零 diff 断言口径**：`ou_live_clap` 目标的 **CMake 定义与源文件集合未变**；wrapper 块加入后**未触发 CLAP 重建**（磁盘 `14627D68…` 不变）。clean 重建 sha 漂移是 MSVC 链接器既知非确定性（D113），**K 锚全绿**才是行为判定；不把"clean 重建字节相同"当门。
+
+### 7. 偏差表 v39 → **v40**（D137–D138；F-12/F-13 登记）
+
+**D137** **VST3 thin 发行态尖峰落定**：`clap-wrapper v0.16.0` + `VST3 SDK 3.8.0_build_66`（均 MIT）经 `OULIVE_BUILD_VST3` 新目标接入；产出 `ou_live_clap.vst3/Contents/x86_64-win/ou_live_clap.vst3`（标准 bundle），与既有 `ou_live_clap.clap` **同名成对**；thin 运行时查找同名 `.clap`（`CLAP_PATH`/系统 CLAP 目录）。wrapper 编译头单独用 CLAP 1.2.6 侧车，插件侧 CLAP **仍 1.2.2**（K3 P6）。GUI 走 `IPlugView → clap_gui win32 set_parent`（实测 attached 成功）。失效安全 = 工厂 null + 扫描 trace（不崩宿主）；上游无显式"未找到"日志（F-12）。**thick 路线未启用**（Q15 保留给正式分发评估）。
+
+**D138** **TUID / 参数 ID 钉死归档**：VST3 component TUID 固定 **`C9E9C573A293D543AC3C4295AB2F7D5B`**（编译期 `CLAP_VST3_TUID_STRING`；FUID 32 hex、无连字符）；参数映射 = `CLAP id & 0x7FFFFFFF` ⇒ **0..4 原值直通**（Tension/Breathiness/Voicing/Gender/Lyric），wrapper 另生成 2 096 个 MIDI 参数（`0xB00000+`，总数 2 101）。存工程重开回归保留 owner 真机（U-10 口径未变）。
+
+**F-12（上游日志缺口）**：wrapper v0.16.0 `wrapasvst3_entry.cpp:171` 在 `findPlugin()` 失败时**直接 return nullptr**，不触发 `"no plugin has been found"`（该 LOGINFO 在后续 `plugins.empty()` 分支）。影响 = "明确错误一行"只能由宿主扫描器/我们的仪器给出。**处置**：不改依赖源码；文档写清 + 建议上游 issue（不阻塞 thin 尖峰；`docs/07` §12.3 给 DAW 侧判据）。
+
+**F-13（上游构建/噪声）**：① `log.h` 的 `CLAP_WRAPPER_LOGLEVEL==1` 分支把 `LOGINFO` 定义成**对象宏**（展开成非法调用，编译失败）⇒ 本批用级别 **2**；② `wrapasvst3.cpp:1030` 无条件 `fprintf(stderr,"\tAUDIO in: …, out: …")`（每次总线建立一行，DAW 控制台噪声）；③ `wrap_vst3.cmake:259` 误用 `TCLP_RESOURCE_DIRECTORY`（拼写）⇒ 无害 warning。均不改依赖，登记备查。
+
+> D124–D136 历史条目一字不动（承接 v18…v39）。
+
+**命令 / 产物**：
+`cmake -S plugin -B plugin/build -DOULIVE_BUILD_CLAP=ON -DOULIVE_BUILD_VST3=ON -DFETCHCONTENT_UPDATES_DISCONNECTED=ON`；
+`cmake --build plugin/build --config Release --target ou_live_vst3`。
+离线仪器 `artifacts/k6s1c/vst3_host_smoke.cpp`（最小 VST3 host：工厂/类/TUID/参数/IPlugView/装卸循环/DBWIN 日志捕获）+
+`build-harness.bat`；K 锚 `artifacts/k6s1c/reg.ps1` + raw `k6s1c-reg-*.txt` + `k6s1c-classic-anchor.txt`；raw `vst3-smoke.txt` / `vst3-missing.txt` / `vst3-host-plugin.log`；文档 `docs/07` §12 + 本 V129（含 **偏差表 v40**）。

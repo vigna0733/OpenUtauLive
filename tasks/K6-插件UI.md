@@ -228,3 +228,26 @@
 - 终审③勘误已办：V128 S4-e 的 GDI/USER 数字据 raw 更正（GDI `10→10`、USER `17→15`；原写措辞不实；两计数均不增长、结论成立）——"delta=0"此后指"不增长"，非零差如实补记。
 - 建议③④落跟进：**F-10**（负 cc-base 静默夹 0——文档注明 base 须 ≥0 或补日志，文档路线已办）/**F-11**（lyrics_count/version relaxed 口径与 F-9① 统一说明已落）。
 - **K6 主链关单** ✅：S1/S2/S2b/S2c-0/S3/S4 六批全绿；owner §11.8.1 点选实测随时；§11.6.4 FL Link 同。NEXT=S1c-VST3。
+
+---
+
+## 27. S1c 批落定（2026-10-18）：clap-wrapper → **VST3 thin 尖峰**（跨 DAW 终局件）
+
+**基线 HEAD `df60199`**（K6 主链关单 + S1c 派发板）。落点 **`plugin/CMakeLists.txt` 只新增** `OULIVE_BUILD_VST3` 块（新目标 `ou_live_vst3`）；
+**`plugin/src/**`、`engine/`、`shared/`、`tools/`、`scripts/`、kernels 零 diff**；`ou_live_clap` 目标源/链接/后缀**一行未动**（K3 P6）。
+
+| 事项 | 结论 | 证据 |
+|---|---|---|
+| **依赖接入（Q13/Q14）** | ✅ `free-audio/clap-wrapper` **v0.16.0**（commit `1cca996e…`）经 FetchContent tag tarball 钉 SHA256；VST3 SDK **3.8.0_build_66**（commit `9fad9770…`）；**均 MIT**（LICENSE 原文入报告）⇒ 不触发 Q13 停报；owner 签收槽位留一屏确认 | `docs/04` **V129** §1 |
+| **许可口径复核** | ✅ clap-wrapper `LICENSE` = `MIT License`（2022 defiantnerd）；VST3 SDK `LICENSE.txt` = `MIT License`（2025 Steinberg）——**无 GPL3/签协议要求** | 同上（可复核本地 `_deps`/`third_party` 原文） |
+| **thin 形态（Q15）** | ✅ `.vst3` 运行时按自身 stem 找同名 `.clap`；产物 `ou_live_clap.vst3/Contents/x86_64-win/ou_live_clap.vst3`（441 856 B）；与 `ou_live_clap.clap` **成对同名**（不改 `.clap` 名，显示名仍 = OpenUtauLive Singer） | V129 §2；`docs/07` §12 |
+| **TUID/参数 ID（Q16/U-10）** | ✅ TUID 钉死 **`C9E9C573A293D543AC3C4295AB2F7D5B`**（编译期，实测工厂 cid 逐字符相等）；VST3 ParamID = CLAP id ⇒ **0..4 直通**（Tension/Breathiness/Voicing/Gender/Lyric）；wrapper 另加 2 096 个 MIDI 参数（`0xB00000+`） | V129 §3 |
+| **IPlugView 桥（U-13）** | ✅ `createView("editor")` 非空；`attached(真实 HWND)` → CLAP `gui.set_parent`；实测 view 384×261 | V129 §4 |
+| **S1V 七条** | ✅ (a) 离线到 bundle/装载 API/IPlugView，REAPER 真机 = owner 一屏；(b) **K 锚全绿**（abi 25/25、classic `ecd3baee…301b`、k3b 8/8、k4a 两源、convert、aeq/areset/driver、cross-lang）；(c) bundle 树 + 导出三件 + 工厂断言；(d) 80 轮装卸 handle/GDI/USER **delta=0**；(e)(f) 移走 `.clap` ⇒ 工厂 null、宿主不崩、扫描 trace 14 行（**"明确错误一行"= 上游 F-12 缺口，待 owner 裁定**）；(g) clap_check **exit=0** | V129 §5；`artifacts/k6s1c/` |
+| **零 diff 断言** | ✅ wrapper 块加入时 `.clap` 磁盘未重建 = **`14627D68…EB70`**（与 S4 相同）；后续强制 clean 重建 sha 漂移属 **D113 MSVC PE 非确定性**（大小恒 173 568 B；K 锚全绿） | V129 §6 |
+| **偏差 v39 → v40** | **D137** VST3 thin 发行态尖峰落定 / **D138** TUID + 参数 ID 钉死归档；**F-12** 上游缺"未找到"显式日志 / **F-13** 上游 log.h level-1 宏缺陷 + 总线 stderr 噪声 | V129 §7 |
+
+- **集成关键点（技术复核，不升范围）**：wrapper v0.16.0 需要 CLAP **1.2.6** 的 draft 头；**未升级插件侧 CLAP（仍 1.2.2）**，只给 wrapper 三个目标加 1.2.6 头侧车 ⇒ 插件产物零变化（K3 P6）。
+- **网络事实**：本机 `github.com` git clone 被阻断，`codeload.github.com` 可达 ⇒ FetchContent 用 **tag tarball + SHA256**（同一 tag，可复现）。依赖未入库（`plugin/build/{_deps,third_party}`，gitignored）。
+- **owner 真机步骤**：`docs/07` **§12.3（REAPER 双态四查）/ §12.4（存工程重开）/ §12.5（Ableton VST3）**；失效演练 §12.6。
+- **NEXT**：owner REAPER/Ableton 实测一屏 → 多 DAW 矩阵（FL + REAPER + Ableton）→ thick 自包含评估（Q15，独立批）。
