@@ -91,7 +91,7 @@
 |---|---|---|
 | F-1 | **冒烟仪器首次误写用户 `plugin.log`**（进程内 SetEnvironmentVariable 不影响已启动子进程的 CRT getenv 快照）——agent 已按最后一次启动标记截断还原，改由父进程设 `OULIVE_LOG_PATH` 隔离后续 | 教训：仪器日志一律隔离路径；截断还原=相应对仪器而非对用户数据。S3 派发带提醒：**仪器落笔只能进 artifacts/** |
 | F-2 | 控件未新建 .cpp（避免动 CMakeLists = 违反 ark 零 diff 边界）——S2 落在 plugin_gui.{h,cpp} 内 | 若后续文件超 ~800 行，S4 开批时允许 plugin/src/gui/ 加新 gcc 源文件 + CMakeLists +N 行（届时属白名单，需预先申报）|
-| F-3 | 四旋钮固定盯默认 CC1/11/2/4，**若工程用非默认 setMapping 则不跟随** | owner 待验项（docs/07 §11.4 已标）；MVP 不做跟随；若你 FL 用 CH 题 setMapping 请报 |
+| F-3 | 四旋钮固定盯默认 CC1/11/2/4，**若工程用非默认 setMapping 则不跟随** | ✅ **已落（S2c-b2，v37/D131）**：`[bind] knobs=` 可换绑（默认仍 1/11/2/4）⇒ UI 标签 / 引擎 `setMapping` / 出站镜像三处同源；未配置 = 现状。证据 `docs/04` V126 |
 | F-4 | U1 定案（embedded）已入 §16 | 关 |
 
 | F-5 | **S2 排空回调的 LogLine 文件写入在音频线程**（cap 64 条、纯诊断）——终审⚠不阻塞 | ✅ **已落（S2b 顺带，v36/D128）**：音频线程诊断全部改走**无锁日志环**（`PluginGui::AudioLog`），**主线程**（GUI `WM_TIMER` / `destroy` / 插件 `deactivate`）排空后经 `LogLine` 落盘 ⇒ **音频线程代码零文件 I/O**（`grep LogLine plugin/src/plugin.cpp` 剩余命中全在主线程）。证据 `docs/04` V125 步骤 3 |
@@ -146,7 +146,7 @@
 - 仍开放的后续（照 §20 排程，优先级不变）：**S2c-0 出站参数链**（了结 FL Link to controller/"Last tweaked"——(b) 症状仍未通）、**S2c-b2** CC 号可配（现在仍钉 1/11/2/4，owner 设备号若不同需 FL 桥接过渡）、**S2c-d** CC 日志额度盲点；S2c-a 视觉跟随**待 owner 复测**（推子动时屏上滑条是否跟着走——理论已在 HEAD）。
 - 观测留档：本轮日志见 2 次"提交被钉住 ~100/216 ms 后自恢复"（K5b-2 同族实弹现身，引擎自愈无欠载）——owner 听感若有"开头卡一下"记忆请回报，作 K5b-2 立项素材。
 
-| F-6 | **无 GUI 场景 F-5 日志环只在 deactivate 排空**（满 256 条后诊断丢弃；S2 之前无此题） | S2c-0 派发带：activate 或事件驱动补排空点（或报告写明上限语义）；"无锁无分配"措辞对 CRT 收紧 |
+| F-6 | **无 GUI 场景 F-5 日志环只在 deactivate 排空**（满 256 条后诊断丢弃；S2 之前无此题） | ✅ **已落（S2c-0，v37/D132）**：`activate` + 看门狗 200 ms tick 排空；`DrainAudioLog` 改 CAS 认领 ⇒ 多消费者安全；"无锁无分配"措辞对 CRT 收紧。证据 `docs/04` V126 §3 |
 | F-7 | S2b 终审④⑤：GDI"欠报"断言撤回（改为删后计数稳定非泄漏；raw gdi_probe4-rerun.txt 入档）+ docs/04 :70→:105 行号更正 | 已办（6368bd2 后续更正 commit）；commit message 交`\n`笔误不重写历史、口头在案 |
 
 ---
@@ -156,3 +156,23 @@
 - **owner："ui没问题，滑条在跟随了"** → **Q3 外观复判通过**（S2b 暗色三列/Segoe UI 版定案）；**S2c-a 视觉跟随通关**（硬件 CC → 屏上滑条自动跟随，RefreshAllKnobs+WM_TIMER 实弹成立）——§21 的"待 owner 复测"槽位关闭。
 - 至此 MIDI↔UI **双向闭环**：推子→引擎（§21）+ 推子→滑条显示（本轮）+ 滑条→引擎（S2 对拍）三向全通。
 - 仍开放：**S2c-0 出站参数链**（FL Link to controller/Last tweaked——(b) 根因）、S2c-b2（CC 号可配）、S2c-d（日志额度）、F-6（无 GUI 排空上限随批带）。
+
+---
+
+## 23. S2c-0 批落定（2026-10-18）：出站参数链 + `[bind]` 接线 + CC 日志 —— (b) 代码侧关闭
+
+**基线 HEAD `c6f3b92`**；实现在 `plugin/src/plugin.cpp` + `plugin/src/gui/plugin_gui.{h,cpp}`（**`plugin/src` 之外零 diff**：engine/shared/tools/scripts/kernels、docs/10/11/12、`plugin/CMakeLists.txt` 全空）。
+
+| 事项 | 结论 | 证据 |
+|---|---|---|
+| **S2c-0a 出站参数链**（了结 (b)） | ✅ UI 滑条 → `PARAM_GESTURE_BEGIN` + `PARAM_VALUE` + `PARAM_GESTURE_END`（process **与** flush 两条路径都实测）；`get_value` 与滑条/CC 同源；参数→UI 跟随已接 | `docs/04` **V126**；`artifacts/k6s2c/smoke.txt` |
+| **CC 入站出站镜像** | ✅ CC 命中四旋钮 ⇒ `PARAM_VALUE`（无手势 + `DONT_RECORD`）；`request_flush` 计数实测（线程合规：音频线程只置 pending，主线程/看门狗补发） | 同上 |
+| **S2c-b2 `[bind]` 接线**（了结 F-3） | ✅ `cc`/`cc-mode`/`cc-base` 与引擎 B2 同语义；新增 `knobs=` 四号可配（默认 1/11/2/4）；CC 透传不被吞（CC75 事件环可见） | `artifacts/k6s2c/smoke-bind.log` |
+| **S2c-d 日志** | ✅ 去"前 16 条额度"→ 每号首条 + 1 s 变化节流；未映射落 `CC n（未映射，丢弃）` | `artifacts/k6s2c/smoke-default.log` |
+| **F-6** | ✅ `activate` + 看门狗 200 ms 排空；CAS 多消费者；CRT 措辞收紧 | `docs/04` V126 §3 |
+| **验收** | ✅ K 锚全绿（abi **与 S1 raw IDENTICAL**、classic **`ecd3baee…301b`**、k3b 8/8、k4a 两源、对拍四通道 memcmp 全同）；GDI/USER delta=0；参数 ID 0..4 零变化；`[bind] knobs=` 三处跟随实测 | `artifacts/k6s2c/k6s2c-reg-*.txt` |
+| **构建指纹** | `ou_live_clap.clap` **166 912 B / `BD4FC19D…`**（S2b：154 112 B / `02F27C37…`） | `docs/04` V126 |
+
+- **仍待 owner 真机**（离线仪器不可替代）：FL `Last tweaked` 抓参数 + `Link to controller` 成功一屏 —— 步骤见 `docs/07` **§11.6.4**（含日志判据表）。这是 (b) 的最终验收。
+- **偏差 v36 → v37**：**D130** 出站参数链落定（(b) 定案槽；`request_flush` 线程合规说明）/ **D131** `[bind]` knobs 可配 + CC 透传 / **D132** 日志限流 + 未映射落日志 + F-6。
+- **NEXT**：owner FL Link 实测 → S3 状态显示 → S4 歌词点选 → S1c-VST3。remote-controls 仍暂缓（仅 Bitwig 有确证收益）。

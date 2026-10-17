@@ -4591,3 +4591,129 @@ dotnet run --project tools\OuLive.SynthSpike -c Release --no-build -- --voiceban
 > D124/D125/D126/D127 等历史条目一字不动（承接 v18…v35）。
 
 **命令 / 产物**：实现 `plugin/src/gui/plugin_gui.{h,cpp}`（S1→S2→S2b）+ `plugin/src/plugin.cpp`（**F-5 日志搬家**）；离线冒烟 `artifacts/k6s2b/gui_smoke.cpp` + `build-smoke.ps1` + `run-smoke.ps1` + `shot.ps1`；raw `artifacts/k6s2b/smoke.txt` / `smoke-plugin.log`；截图 `win-embedded-s2b.png`（新）/ `win-embedded-s2-old.png`（旧）/ `s2b-dpi{96,120,144}.png`；K 锚 `artifacts/k6s2b/reg.ps1` + raw `artifacts/k6s2b/k6s2b-reg-*.txt` + `k6s2b-classic.wav`；文档 `docs/07` §11.4（外观段）+ §11.5（owner 步骤）+ 本 V125（含 **偏差表 v36**）。
+
+---
+
+## V126 ｜ K6 S2c-0：**出站参数链**（PARAM_VALUE + 手势 + request_flush）+ `[bind]` 接线（knobs 可配）+ CC 日志限流 —— **S2c-0 批**
+
+**依据**：`tasks/K6-插件UI.md` **§20**（调查轮结论：**(b) 的根因 = 插件从不向宿主上报参数事件**；`out_events` / `PARAM_GESTURE_*` / `request_flush` 全仓 0 命中）+ §21/§22 开放项 + `artifacts/k6-midi-investigation.md` §6.2（S2c-0/d/b2 拆分）。基线 HEAD **`c6f3b92`**。
+**落点**：`plugin/src/plugin.cpp`、`plugin/src/gui/plugin_gui.{h,cpp}`；**`plugin/src` 之外零 diff**（`engine/` `shared/` `tools/` `scripts/` `kernels/`、`docs/10/11/12`、`plugin/CMakeLists.txt` 全空；`git diff --stat` 仅上述 3 个源文件）。
+
+### 1. 出站参数链（D130）—— 了结 (b)
+
+CLAP `params.h` 场景 III 的三件套全部补齐：
+
+```
+宿主 main-thread 窗口过程（WM_HSCROLL）
+  ├─ P0 小环 → 音频线程 process() 顶部排空 → 既有 PushCc（**引擎/音路不变**）
+  └─ PluginGui::EmitParam → 插件侧 sink（`params[]` 原子 + 出站环）
+        → process()（音频线程）或 params.flush()（主线程）→ out_events
+             ├─ CLAP_EVENT_PARAM_GESTURE_BEGIN（拖动起）
+             ├─ CLAP_EVENT_PARAM_VALUE（param_id 0..3，value 0..1）
+             └─ CLAP_EVENT_PARAM_GESTURE_END（拖动止）
+     并调用 clap_host_params.request_flush()（宿主未给扩展 ⇒ 静默跳过）
+```
+
+- **CC 入站镜像**：`CLAP_EVENT_MIDI 0xB0` 命中四旋钮 CC ⇒ 同一 `process()` 里外发对应
+  `PARAM_VALUE`，**不加手势**、带 **`CLAP_EVENT_DONT_RECORD`**（CLAP 明示：MIDI CC 改参数时
+  宿主应录 CC 自动化而非参数自动化，避免回放双录打架）。只镜像四旋钮号；`[bind] cc`
+  （歌词选择）不映射到 `Lyric` 参数（该参数留给宿主自动化/包络）。
+- **`params.get_value` 同步**：UI 动作在**主线程动作点**写 `params[]` 原子（不等 process）；
+  CC 入站在 `PushCc` 里写同一原子 ⇒ 宿主读值与屏上滑条一致。CC 的 float→double 误差 ≤1e-7
+  （仪器用 1e-6 容差断言）。
+- **参数 → UI 跟随**（§20 验收槽）：`PARAM_VALUE`（process 与 flush 两条入站路径）把值写回
+  `PluginGui::last_cc` ⇒ GUI `WM_TIMER` 120 ms 内把滑条移过去（宿主自动化/链接可见）。
+- **线程纪律（与派发字面的偏差，显式披露）**：`request_flush` 在 CLAP 头文件标注
+  **`[thread-safe, !audio-thread]`**，因此**音频线程（process）绝不调用**：
+  · UI 动作在 `WM_HSCROLL`（主线程）直接调用；
+  · CC 镜像在 `process()` 里只置 `host_flush_pending`，由 GUI `WM_TIMER`（主线程）补发；
+    无 GUI 时由**看门狗 tick**（非音频线程；`request_flush` 标注 thread-safe、仅禁 audio-thread）补发。
+  出站事件仍在 `process()`/`flush()` 直发，**功能不缺失、也不违反线程契约**（失效安全）。
+- **音路零变化判据**：出站事件只写 `out_events`；`shm` 事件环字节、`PushCc`/`PushParam`/
+  `kCcMap`/采样输出未见任何改动。离线对拍：UI 4 事件 vs 手发 MIDI 4 事件 `memcmp` **4/4 全同**。
+
+### 2. `[bind]` 接线 + 四旋钮 CC 可配（D131）—— 了结 F-3
+
+- **插件侧 `[bind]` 不再"解析存储、零生效"**（原 `plugin.cpp:526-529`）：
+  · `cc` / `cc-mode` / `cc-base`：与引擎 **B2 同语义**（引擎自己读同一文件；插件侧读取用于
+    "哪些 CC 有去向"的判定与启动日志）。**CC 透传零变化** —— 插件从不按 `kCcMap` 过滤，
+    `[bind] cc=71` 的 CC71 **原样进事件环**（离线已断言事件环可见）。
+    优先级与引擎一致：`OULIVE_CC_LYRIC` 显式值 > `[bind] cc` > 20；`cc=`（空）= 关闭。
+  · **新增可选 `knobs=1,11,2,4`**（默认 = 现状；允许任意 4 个互不相同的 0–127 整数）：
+    同时更新 ① UI 标签（`tension (71)` 形制）② 引擎 `setMapping` 的 `cc_map`（换绑后的四个 CC
+    仍映射到 tension/breathiness/voicing/gender）③ 出站镜像的 CC→param 表。
+  · `knobs=` 显式配置时**压过工程状态里的 `cc=` 行**（歌词表 = 绑定真值来源，与
+    `lyrics_pinned` 同精神）；未配置时状态行为与 S2b **完全一致**。
+  · **重号保护**：`[bind] cc` 与某旋钮 CC 相同 ⇒ 启动日志明确警告（引擎先判歌词选择，该号
+    不会驱动参数；不猜、不静默）；`knobs=` 非 4 个/越界/重复 ⇒ 保持默认并记日志。
+- **参数表 / 参数 ID 0..4 零变化**（Q16）：`count=5`、`get_info.id == index` 离线断言通过。
+
+### 3. CC 日志限流 + 未映射落日志（D132）—— 了结诊断盲点
+
+| 旧（S2b） | 新（S2c-d） |
+|---|---|
+| `MIDI CC` 日志 = **进程级前 16 条额度**（`static atomic`，不重置）⇒ 额度耗尽后一条都不打 | **每号首条 + 变化节流 1 s/条**（128 槽定长状态，音频线程私有；无锁/无分配）；不再有进程额度 |
+| 未映射 CC 在引擎侧**静默丢弃** | **`[plugin] CC n（未映射，丢弃）`**（每号首条 + 1 s 节流）；判定 = 旋钮 CC ∪ 歌词选择 CC ∪ 工程 `cc_map`（音频线程读原子位图） |
+| 无 GUI 时 F-5 日志环只在 `deactivate` 排空（满 256 丢弃） | **F-6**：`activate` 主线程排空 + **看门狗 200 ms tick** 排空（`DrainAudioLog` 改 CAS 认领 ⇒ GUI/看门狗/deactivate 多消费者安全） |
+
+**措辞收紧（F-6）**：`AudioLog` 只承诺**本层**无锁、无显式分配、无文件 I/O；`vsnprintf` 是
+CRT 调用（内部可能有 locale 锁/线程局部缓冲），不再声称"CRT 内部也零锁零分配"。音路不经此环。
+（V125 的"无锁无分配"按本口径收紧；历史条目不改写。）
+
+### 4. 验收（离线仪器 + K 锚）
+
+| # | 验收项 | 结论 | 证据 |
+|---|---|---|---|
+| S2c-0a | **UI 拖动 → 手势 + PARAM_VALUE**（flush 与 process 两条出站路径） | ✅ 序列逐条一致：`BEGIN p=0 → VALUE p=0 32/127 → END p=0`；其余三钮 ×3 = 9 条 | `artifacts/k6s2c/smoke.txt` |
+| S2c-0b | **CC 入站 → 出站镜像** | ✅ `{VALUE p=0 v=0.787402 f=0x2}`（**无手势**、`DONT_RECORD`）；`get_value` = 100/127；第二旋钮 CC11/CC72 → param 1 亦断言 | 同上 |
+| S2c-0c | **request_flush** | ✅ UI 拖动即计数（**0 → 2**）；CC 镜像后补发：**8 → 9**；宿主未给扩展 ⇒ 跳过（`flush_unavailable` 计数） | `smoke.txt` + `smoke-default.log` |
+| S2c-0d | **音路零变化 / 对拍** | ✅ 本块事件环新增 **8**（4 UI + 4 MIDI）；四通道 `memcmp` **全同**；`plugin/src` 外零 diff | `smoke.txt` |
+| S2c-b2 | **`[bind] knobs=` 三处跟随** | ✅ 默认 `tension (1)…gender (4)`；换绑后 `tension (71)…gender (74)`，出站 param_id/事件环 CC 同步；`[bind] cc=75` 的 CC75 **原样进环**；CC20 变为"未映射" | `smoke.txt` + `smoke-bind.log` |
+| S2c-d | **日志限流/未映射** | ✅ 20 个新 CC 号（30..49）**首条全部落盘**（旧额度 16 条不够）；`CC 71（未映射，丢弃）` / `CC 99（未映射，丢弃）` 格式如约 | `smoke-default.log` |
+| F-6 | **无 GUI 排空 + 措辞** | ✅ `activate` + 看门狗 tick 排空；`DrainAudioLog` CAS 多消费者；注释/文档如实写 CRT 边界 | 源码 + 本 V126 §3 |
+| GDI | **开/关循环不回归** | ✅ **GDI before=1 after=1（delta=0）**；USER 3→3（delta=0）；destroy 后无窗口/TRACKBAR 残留 | `smoke.txt` |
+| K 锚 | **全量重跑全绿** | ✅ abi **25/25 且与 S1 raw IDENTICAL（29 行零行差）**；cross-lang（`underrun_count 0`）；selftest 双态（`overrun=0`）；k3b **8/8**；k3 drive `b2159cc8…`/`7f375629…`；k4a 两源六锚与 S2b 同；convert `1672dfed…`/`e9ff050f…`；aeq/areset 逐位；classic **`ecd3baee…301b`**；clap_check `CLAP 壳通过`；capture 12 例 | `artifacts/k6s2c/k6s2c-reg-*.txt` + `k6s2c-classic.wav` |
+| 参数 ID | **0..4 零变化** | ✅ `count=5` + `get_info.id==index` | `smoke.txt` |
+
+> **FL 真机 = owner 步骤**（本机无 DAW）：Last tweaked 抓参数 + Link 成功一屏见 `docs/07` §11.6。
+> 离线仪器能证的到这里为止：宿主侧收到的**事件类型/param_id/值/flags/顺序/计数**已逐条断言。
+
+### 构建指纹（**机本标识**）
+
+| 文件 | 大小 | sha256 | 备注 |
+|---|---|---|---|
+| `plugin/build/Release/ou_live_clap.clap` | **166 912 B** | `BD4FC19D8E1E4306B7C527FED7D67766C6209CE561AB78620EB37C8A81281E28` | S2c 新构建（S2b `02F27C37…` / 154 112 B） |
+| `plugin/build/Release/ou_live_clap_check.exe` | 38 400 B | `FDD15A07…` | 随源码重建（与 S1/S2b 同源） |
+| `artifacts/fl-deploy/ou_live_clap.clap` | 166 912 B | 同上 | 部署 stage 已刷（机本，不入 git） |
+| `OuLive.Engine*.{exe,dll}` 等 .NET 件 | 不变 | — | **本轮未重编引擎/tools** |
+
+> **MSVC PE 非重建可复现（D113 场）**：上表 sha 为**本机标识**；回归判定一律以 **K 锚 sha / 互相对照**为准。
+
+### B5 ✓（只加）：偏差表 v36 → **v37**（D130–D132）
+
+**D130** **出站参数链落定（(b) 定案槽）**：UI 滑条动作与 CC 入站命中四旋钮都向宿主发
+`CLAP_EVENT_PARAM_VALUE`；UI 拖动以 `PARAM_GESTURE_BEGIN/END` 包裹；CC 镜像**无手势**且带
+`CLAP_EVENT_DONT_RECORD`。`params.get_value` 与屏上滑条/CC 同源（UI 在主线程动作点写原子）。
+`clap_host_params.request_flush` 只在**非音频线程**调用（UI 动作直接调；CC 镜像置 pending 由
+`WM_TIMER`/看门狗 tick 补发）——CLAP 标注 `!audio-thread`，故与派发字面"CC 入站即调"做了
+**线程合规的等价实现**（功能不缺失，宿主未给扩展则失效安全）。出站只写 `out_events`，音路零 diff。
+
+**D131** **`[bind]` knobs 可配 + CC 透传**：插件侧 `[bind]` 接线（原"零生效"）：`cc` /
+`cc-mode` / `cc-base` 与引擎 B2 同语义（优先级 env > bind > 20；空 = 关）；新增
+`knobs=1,11,2,4`（默认现状）同步 UI 标签 / 引擎 `cc_map` / 出站镜像三处；显式 `knobs=`
+压过工程状态 `cc=` 行（表 = 绑定真值源）；重号/非法值明确日志且不猜。**CC 从不被
+`kCcMap` 过滤**（既有行为，本轮加断言固化）⇒ `[bind] cc=71` 原样进事件环。
+
+**D132** **CC 日志限流 + 未映射落日志**：`MIDI CC` 去掉"进程级前 16 条额度"，改**每号首条 +
+变化节流 1 s/条**；新增 `[plugin] CC n（未映射，丢弃）`（同节流，判定含旋钮/歌词/工程映射）。
+**F-6** 一并落定：`activate` + 看门狗 200 ms 排空；`DrainAudioLog` 多消费者 CAS；"无锁无分配"
+措辞对 CRT 收紧（只承诺本层）。
+
+> D124–D129 等历史条目一字不动（承接 v18…v36）。
+
+**命令 / 产物**：实现 `plugin/src/plugin.cpp` + `plugin/src/gui/plugin_gui.{h,cpp}`；离线仪器
+`artifacts/k6s2c/gui_smoke.cpp` + `build-smoke.ps1` + `run-smoke.ps1`（`request_flush` 计数、
+`out_events` 序列、`[bind]` 两态、日志断言）；raw `artifacts/k6s2c/smoke.txt` /
+`smoke-default.log` / `smoke-bind.log`；K 锚 `artifacts/k6s2c/reg.ps1` + raw
+`artifacts/k6s2c/k6s2c-reg-*.txt` + `k6s2c-classic.wav`；文档 `docs/07` §11.6 + 本 V126
+（含 **偏差表 v37**）。

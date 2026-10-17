@@ -145,7 +145,7 @@ std::vector<std::string> LyricsFromFile() {
   return out;
 }
 
-std::vector<std::string> LyricsFromEnv();
+std::vector<std::string> LyricsFromEnv(std::vector<std::pair<std::string, std::string>>* bind_out = nullptr);
 bool LyricsEnvConfigured() {
   // **V99**：文件存在也算"已配置" ✓（这样工程里保存的旧状态不会盖掉它 ✓）
   if (!LyricsFromFile().empty()) return true;
@@ -491,7 +491,9 @@ std::string DescribeKv(const std::vector<std::pair<std::string, std::string>>& k
 
 // 读 `lyrics.txt`；若首条实体行 = 新表头 ⇒ 解析 + 打印插件侧日志并返回 true（`out` = 行序）。
 // 返回 false = "不是新格式" ⇒ 交给 legacy 分支（一字未动）。
-bool TryLoadModernTableFile(std::vector<std::string>* out) {
+// **S2c-b2**：`bind_out` 非空时把 `[bind]` 解析结果交给调用方（插件侧接线：knobs / cc 透传判定）。
+bool TryLoadModernTableFile(std::vector<std::string>* out,
+                            std::vector<std::pair<std::string, std::string>>* bind_out = nullptr) {
   const std::string path = LyricsFilePath();
   if (path.empty()) return false;
   std::ifstream in(path.c_str(), std::ios::binary);
@@ -524,19 +526,20 @@ bool TryLoadModernTableFile(std::vector<std::string>* out) {
             DescribeKv(table.meta).c_str());
   }
   if (!table.bind.empty()) {
-    LogLine("[plugin] 表 [bind]：已解析存储 %zu 项（**本批行为零生效**，B2 才接线 —— R2）：%s",
+    LogLine("[plugin] 表 [bind]：已解析 %zu 项（S2c-b2 起 cc/cc-mode/cc-base/knobs 由插件侧接线）：%s",
             table.bind.size(), DescribeKv(table.bind).c_str());
   }
+  if (bind_out != nullptr) *bind_out = table.bind;
   *out = table.lines;
   return true;
 }
 
-std::vector<std::string> LyricsFromEnv() {
+std::vector<std::string> LyricsFromEnv(std::vector<std::pair<std::string, std::string>>* bind_out) {
   // **K5 B1b**：文件首条实体行 = `#!oulive-table N` ⇒ 走新格式（自带日志；行序与引擎 TableLoader 一致）；
   // 下方 legacy 原语句**一字未改** —— K3 P6(a)：只增行 / 分支。
   {
     std::vector<std::string> modern;
-    if (TryLoadModernTableFile(&modern)) {
+    if (TryLoadModernTableFile(&modern, bind_out)) {
       // 与引擎一致：表头存在即不降级；空表（无 [table] 条目）⇒ 只有默认「a」。
       if (modern.empty()) return std::vector<std::string>{"a"};
       return modern;
@@ -589,6 +592,17 @@ std::vector<std::string> LyricsFromEnv() {
   return out.empty() ? std::vector<std::string>{"a"} : out;
 }
 struct Plugin {
+  Plugin() {
+    // **S2c-b2**：旋钮 CC 默认 = `kCcMap`（1/11/2/4）；`[bind] knobs=` 可在创建时换绑。
+    for (int i = 0; i < oulive::kGuiKnobCount; ++i) knob_cc[i].store(kCcMap[i].cc);
+    // **S2c-d**：CC 日志限流状态（音频线程私有；-1 = 该 CC 尚未记录过）。
+    for (int i = 0; i < 128; ++i) {
+      cc_log_value[i] = -1;
+      cc_log_ms[i] = -1;
+      cc_unmapped_ms[i] = -1;
+    }
+  }
+
   clap_plugin_t plugin{};
   const clap_host_t* host = nullptr;
   // **K6 S1**：最小可见窗口状态（clap.gui/win32）。**只有宿主 main-thread 触碰**；
@@ -610,6 +624,20 @@ struct Plugin {
   std::atomic<int64_t> sample_position{0};
   std::atomic<double> params[kParamCount];
   std::atomic<uint32_t> active_notes{0};
+
+  // ---- K6 S2c-0/b2：出站参数链 + 旋钮绑定（音频线程只读原子；主线程换绑）----
+  /// 四旋钮当前等效 CC 号（`kCcMap[i].param` 为对应参数；`[bind] knobs=` 可换绑）。
+  std::atomic<int32_t> knob_cc[oulive::kGuiKnobCount];
+  /// 引擎侧"歌词选择 CC"的**有效号**（env 显式 > `[bind] cc` > 20；-1 = 关闭）。
+  /// 插件只用它判定"哪些 CC 不是哑的"（未映射日志）与日志自述；选择语义在引擎侧。
+  std::atomic<int32_t> lyric_cc{20};
+  /// CC 0..127 的"引擎侧有去向"位图（旋钮 / 歌词选择 / 工程状态 cc_map）——音频线程读。
+  std::atomic<uint64_t> mapped_cc[2] = {0, 0};
+
+  // ---- K6 S2c-d：CC 日志限流（音频线程私有；无锁、无分配）----
+  int32_t cc_log_value[128];      // 该 CC 上次记录的值（-1 = 未记录）
+  int64_t cc_log_ms[128];         // 该 CC 上次记录的单调毫秒
+  int64_t cc_unmapped_ms[128];    // 该 CC 上次"未映射"记录的单调毫秒（-1 = 未记录）
 
   // 音频线程用的预分配缓冲（**绝不在 process 里分配**）
   static constexpr int kMaxFrames = 4096;
@@ -645,10 +673,17 @@ struct Plugin {
   // 例如 VCV 的 `e あ`，所以不能用空格分隔）。
   //   例：OULIVE_LYRICS="e あ"
   //   例：OULIVE_LYRICS="a あ|e あ|i あ"
-  std::vector<std::string> lyrics = LyricsFromEnv();
+  // **S2c-b2**：`[bind]` 段随歌词表一起解析（`bind_kv` 必须先于 `lyrics` 声明）。
+  std::vector<std::pair<std::string, std::string>> bind_kv;   // 新格式表 [bind]（插件侧接线用）
+  std::vector<std::string> lyrics = LyricsFromEnv(&bind_kv);
   // 环境变量一旦显式设置，就**压过**工程里保存的旧歌词：否则用户在 FL 工程里存过 `a`，
   // 后面无论怎么设环境变量都会被状态回读覆盖（实测踩到）。
   bool lyrics_pinned = LyricsEnvConfigured();
+  /// **S2c-b2**：`[bind] knobs=` 显式配置 ⇒ 旋钮绑定**压过**工程状态里的 `cc=` 行
+  /// （歌词表是"真值来源"；与 `lyrics_pinned` 同精神）。未配置 ⇒ 状态行为与 S2b 完全一致。
+  bool knobs_pinned = false;
+  /// `[bind]` 段是否出现（仅诊断日志）。
+  bool bind_seen = false;
   // key switch 区间（**V69 起可用环境变量配置**）：旋律弹到该音高区间内的音时，
   // 歌词指针复位到第一个音素（Alter/Ego 风格）——即"用低音区当复位键"。
   //   例：OULIVE_KEYSWITCH="36-47"   （C1..B1 作复位区）
@@ -747,6 +782,298 @@ void LogLine(const char* format, ...) {
   va_end(args);
   std::fprintf(g_log, "\n");
   std::fflush(g_log);
+}
+
+// ---------------------------------------------------------------------------
+// **S2c-0 / S2c-b2 / S2c-d**：参数出站、旋钮绑定、CC 日志限流（全部在 plugin.cpp 内）
+// ---------------------------------------------------------------------------
+
+/// `[bind] knobs=` 值解析：恰好 4 个互不相同的 0..127 整数（逗号分隔，允许空白）。
+bool ParseKnobCcs(const std::string& spec, int32_t out[oulive::kGuiKnobCount]) {
+  int32_t vals[oulive::kGuiKnobCount] = {};
+  int n = 0;
+  size_t p = 0;
+  while (p <= spec.size()) {
+    const size_t comma = spec.find(',', p);
+    const std::string tok =
+        TrimWs(spec.substr(p, comma == std::string::npos ? std::string::npos : comma - p));
+    if (tok.empty() || n >= oulive::kGuiKnobCount) return false;
+    int v = 0;
+    for (const char ch : tok) {
+      if (ch < '0' || ch > '9') return false;
+      v = v * 10 + (ch - '0');
+      if (v > 127) return false;
+    }
+    vals[n++] = v;
+    if (comma == std::string::npos) break;
+    p = comma + 1;
+  }
+  if (n != oulive::kGuiKnobCount) return false;
+  for (int i = 0; i < n; ++i) {
+    for (int j = i + 1; j < n; ++j) {
+      if (vals[i] == vals[j]) return false;   // 两个旋钮同号 ⇒ 语义不明，拒绝
+    }
+  }
+  for (int i = 0; i < n; ++i) out[i] = vals[i];
+  return true;
+}
+
+/// CC → 四旋钮的参数序号（0..3）；未命中返回 -1。**音频线程可调**（只读原子）。
+int32_t KnobParamForCc(const Plugin* self, int32_t cc) {
+  for (int i = 0; i < oulive::kGuiKnobCount; ++i) {
+    if (self->knob_cc[i].load(std::memory_order_relaxed) == cc) {
+      return static_cast<int32_t>(kCcMap[i].param);
+    }
+  }
+  return -1;
+}
+
+/// 重建"引擎侧有去向"的 CC 位图（主线程；旋钮 + 歌词选择 + 工程 cc_map）。
+void RebuildMappedCc(Plugin* self) {
+  uint64_t lo = 0, hi = 0;
+  auto set = [&](int cc) {
+    if (cc < 0 || cc >= 128) return;
+    if (cc < 64) lo |= (1ull << cc);
+    else hi |= (1ull << (cc - 64));
+  };
+  {
+    std::lock_guard<std::mutex> lock(self->state_mutex);
+    for (const auto& kv : self->cc_map) set(kv.first);
+  }
+  for (int i = 0; i < oulive::kGuiKnobCount; ++i) set(self->knob_cc[i].load(std::memory_order_relaxed));
+  set(self->lyric_cc.load(std::memory_order_relaxed));
+  self->mapped_cc[0].store(lo, std::memory_order_relaxed);
+  self->mapped_cc[1].store(hi, std::memory_order_relaxed);
+}
+
+/// 该 CC 是否在引擎侧有去向（音频线程可调）。
+bool CcMapped(const Plugin* self, int cc) {
+  if (cc < 0 || cc >= 128) return false;
+  const uint64_t bits = self->mapped_cc[cc >> 6].load(std::memory_order_relaxed);
+  return ((bits >> (cc & 63)) & 1ull) != 0;
+}
+
+/// 四旋钮换绑：原子表 + 引擎 `cc_map`（setMapping 内容）+ GUI 标签同源更新。
+void ApplyKnobCcs(Plugin* self, const int32_t ccs[oulive::kGuiKnobCount]) {
+  for (int i = 0; i < oulive::kGuiKnobCount; ++i) self->knob_cc[i].store(ccs[i]);
+  {
+    std::lock_guard<std::mutex> lock(self->state_mutex);
+    self->cc_map.clear();
+    for (int i = 0; i < oulive::kGuiKnobCount; ++i) {
+      self->cc_map.emplace_back(ccs[i], kParams[kCcMap[i].param].id);
+    }
+  }
+  oulive::GuiKnob knobs[oulive::kGuiKnobCount] = {};
+  for (int i = 0; i < oulive::kGuiKnobCount; ++i) {
+    knobs[i].cc = ccs[i];
+    knobs[i].param = kCcMap[i].param;
+    knobs[i].default_value = kParams[kCcMap[i].param].def;
+  }
+  oulive::GuiSetKnobs(&self->gui, knobs, oulive::kGuiKnobCount);
+  RebuildMappedCc(self);
+}
+
+/// `[bind]` 段 → 插件侧接线（S2c-b2）。语义与引擎 B2 对齐：
+///   · `cc` / `cc-mode` / `cc-base` = **引擎侧歌词选择**配置（引擎自己读同一文件；插件侧用 `cc`
+///     判定"哪些 CC 不是哑的"并写日志，**不改变转发** ⇒ 命中的 CC 原样进事件环）；
+///   · `knobs` = **插件层四旋钮映射**（新增可选键；缺省 = 1,11,2,4 = 现状）。换绑后
+///     UI 标签 / 引擎 setMapping / 出站镜像三处同源跟随。
+void ApplyBindConfig(Plugin* self) {
+  const bool has_bind = !self->bind_kv.empty();
+  self->bind_seen = has_bind;
+  auto bind_value = [self](const char* key, std::string* out) {
+    for (const auto& kv : self->bind_kv) {
+      if (kv.first == key) { *out = kv.second; return true; }
+    }
+    return false;
+  };
+
+  // ---- knobs（插件层四旋钮映射）----
+  int32_t ccs[oulive::kGuiKnobCount];
+  for (int i = 0; i < oulive::kGuiKnobCount; ++i) ccs[i] = kCcMap[i].cc;
+  std::string knobs_spec;
+  const bool knobs_configured = bind_value("knobs", &knobs_spec);
+  bool knobs_applied = false;
+  if (knobs_configured) {
+    if (ParseKnobCcs(knobs_spec, ccs)) {
+      self->knobs_pinned = true;
+      knobs_applied = true;
+    } else {
+      LogLine("[plugin] 表 [bind] knobs=`%s` 非法（须 4 个互不相同的 0–127 整数，逗号分隔）"
+              "⇒ **保持默认 CC1/11/2/4**（不猜）", knobs_spec.c_str());
+    }
+  }
+  ApplyKnobCcs(self, ccs);
+
+  // ---- cc（引擎侧歌词选择；优先级与引擎一致：env 显式 > [bind] > 20）----
+  int32_t effective_cc = 20;
+  const char* env = std::getenv("OULIVE_CC_LYRIC");
+  bool env_configured = false;
+  if (env != nullptr && *env != '\0') {
+    char* end = nullptr;
+    const long v = std::strtol(env, &end, 10);
+    if (end != env && *end == '\0' && v >= 0 && v <= 127) {
+      effective_cc = static_cast<int32_t>(v);
+      env_configured = true;
+    }
+  }
+  std::string cc_spec;
+  const bool bind_cc_present = bind_value("cc", &cc_spec);
+  if (!env_configured && bind_cc_present) {
+    if (cc_spec.empty()) {
+      effective_cc = -1;   // 与引擎一致：空 = 关闭 CC 选择
+    } else {
+      char* end = nullptr;
+      const long v = std::strtol(cc_spec.c_str(), &end, 10);
+      if (end != cc_spec.c_str() && *end == '\0' && v >= 0 && v <= 127) {
+        effective_cc = static_cast<int32_t>(v);
+      } else {
+        LogLine("[plugin] 表 [bind] cc=`%s` 非法（须 0–127 或空）⇒ 沿用 %d（与引擎同规则）",
+                cc_spec.c_str(), effective_cc);
+      }
+    }
+  }
+  self->lyric_cc.store(effective_cc, std::memory_order_relaxed);
+
+  // ---- cc-mode / cc-base（仅日志自述；选择语义在引擎侧）----
+  std::string mode = "linear";
+  if (!bind_value("cc-mode", &mode) || mode.empty()) mode = "linear";
+  if (mode != "linear" && mode != "direct") {
+    LogLine("[plugin] 表 [bind] cc-mode=`%s` 本批未实现（只认 linear/direct）⇒ 引擎按 linear",
+            mode.c_str());
+    mode = "linear";
+  }
+  int32_t cc_base = 0;
+  std::string base_spec;
+  if (bind_value("cc-base", &base_spec) && !base_spec.empty()) {
+    char* end = nullptr;
+    const long v = std::strtol(base_spec.c_str(), &end, 10);
+    if (end != base_spec.c_str() && *end == '\0') cc_base = static_cast<int32_t>(v);
+    else LogLine("[plugin] 表 [bind] cc-base=`%s` 非法（须整数）⇒ 忽略", base_spec.c_str());
+  }
+  RebuildMappedCc(self);
+
+  // ---- 启动日志（一眼看清插件侧最终生效值）----
+  const char* cc_source = env_configured ? "env" : (bind_cc_present ? "[bind]" : "缺省");
+  LogLine("[plugin] 表 [bind] 插件侧激活：歌词选择 CC=%d（%s）｜cc-mode=%s｜cc-base=%d｜"
+          "旋钮 CC=%d,%d,%d,%d（%s）%s",
+          effective_cc, cc_source, mode.c_str(), cc_base, ccs[0], ccs[1], ccs[2], ccs[3],
+          knobs_applied ? "[bind] knobs" : "默认", has_bind ? "" : "（无 [bind] 段）");
+  if (effective_cc >= 0) {
+    for (int i = 0; i < oulive::kGuiKnobCount; ++i) {
+      if (ccs[i] == effective_cc) {
+        LogLine("[plugin] ⚠ [bind] cc=%d 与旋钮 CC 重号：引擎**先判歌词选择** ⇒ 该旋钮的 CC "
+                "不会驱动参数（仍会出站镜像）；建议换号", effective_cc);
+      }
+    }
+  }
+}
+
+/// **S2c-0**：把 `clap_event_param_value` / `PARAM_GESTURE_*` 推给宿主。
+/// `kind`：0 = 值，1 = 手势开始，2 = 手势结束。`out == nullptr` ⇒ 不推（失效安全）。
+bool PushOutParamEvent(const clap_output_events_t* out, uint32_t param, double value, uint32_t kind,
+                       uint32_t flags, uint32_t time) {
+  if (!out || !out->try_push || param >= kParamCount) return false;
+  if (kind == 1 || kind == 2) {
+    clap_event_param_gesture_t ev{};
+    ev.header.size = sizeof(ev);
+    ev.header.time = time;
+    ev.header.space_id = CLAP_CORE_EVENT_SPACE_ID;
+    ev.header.type = (kind == 1) ? CLAP_EVENT_PARAM_GESTURE_BEGIN : CLAP_EVENT_PARAM_GESTURE_END;
+    ev.header.flags = 0;
+    ev.param_id = param;
+    return out->try_push(out, &ev.header);
+  }
+  clap_event_param_value_t ev{};
+  ev.header.size = sizeof(ev);
+  ev.header.time = time;
+  ev.header.space_id = CLAP_CORE_EVENT_SPACE_ID;
+  ev.header.type = CLAP_EVENT_PARAM_VALUE;
+  ev.header.flags = flags;
+  ev.param_id = param;
+  ev.cookie = nullptr;
+  ev.note_id = -1;
+  ev.port_index = -1;
+  ev.channel = -1;
+  ev.key = -1;
+  ev.value = value;
+  return out->try_push(out, &ev.header);
+}
+
+/// main-thread UI sink：落 `params[]`（get_value 同步）+ 入出站环。
+void PluginGuiParamSink(void* ctx, uint32_t param, double value, int32_t kind) {
+  auto* self = static_cast<Plugin*>(ctx);
+  if (!self || param >= kParamCount) return;
+  if (kind == 0) {
+    if (value < kParams[param].min) value = kParams[param].min;
+    if (value > kParams[param].max) value = kParams[param].max;
+    self->params[param].store(value);   // 宿主 get_value 立即与屏上滑条一致
+  }
+  self->gui.PushParamEvent(param, value, static_cast<uint32_t>(kind));
+}
+
+/// 把出站环里的 UI 事件推给宿主（process 音频线程 / params.flush 主线程均可调）。
+/// `main_thread`：true ⇒ 日志走 `LogLine`（flush 是主线程）；false ⇒ 走无锁日志环（音频线程）。
+void DrainParamOutToHost(Plugin* self, const clap_output_events_t* out, uint32_t time,
+                         bool main_thread) {
+  if (!out) return;
+  const uint32_t n = self->gui.DrainParamEvents([self, out, time](const oulive::GuiParamEvent& e) {
+    if (PushOutParamEvent(out, e.param, e.value, e.kind, e.flags, time)) {
+      self->gui.param_out_emitted.fetch_add(1, std::memory_order_relaxed);
+    } else {
+      self->gui.param_out_failed.fetch_add(1, std::memory_order_relaxed);
+    }
+  });
+  if (n == 0) return;
+  static std::atomic<uint32_t> logged{0};
+  const uint32_t seq = logged.fetch_add(1, std::memory_order_relaxed);
+  const bool due = (seq < 24) || (seq % 64 == 0);
+  if (!due) return;
+  if (main_thread) {
+    LogLine("[plugin] 出站参数事件 %u 条（UI→宿主；params.flush 主线程发出）", n);
+  } else {
+    self->gui.AudioLog("[plugin] 出站参数事件 %u 条（UI→宿主；process 音频线程发出）", n);
+  }
+}
+
+/// 宿主参数变化（自动化 / 链接）→ 面板滑条跟随（S2c-0；§20 的"参数→UI 跟随"）。
+void NoteParamToUi(Plugin* self, uint32_t param, double value) {
+  if (param >= static_cast<uint32_t>(kParamCount)) return;
+  for (int i = 0; i < oulive::kGuiKnobCount; ++i) {
+    if (kCcMap[i].param == param) {   // 歌词参数（4）没有滑条 ⇒ 不命中
+      oulive::PluginGui::NoteCc(&self->gui, self->knob_cc[i].load(std::memory_order_relaxed),
+                                static_cast<float>(value));
+      return;
+    }
+  }
+}
+
+/// **S2c-d**：每号首条 + 变化节流（1 s/条）——取代"进程级前 16 条额度"。
+bool CcLogDue(Plugin* self, int32_t cc, uint32_t raw) {
+  if (cc < 0 || cc >= 128) return false;
+  const int64_t now = NowMs();
+  if (self->cc_log_value[cc] < 0) {
+    self->cc_log_value[cc] = static_cast<int32_t>(raw);
+    self->cc_log_ms[cc] = now;
+    return true;
+  }
+  if (self->cc_log_value[cc] != static_cast<int32_t>(raw) && now - self->cc_log_ms[cc] >= 1000) {
+    self->cc_log_value[cc] = static_cast<int32_t>(raw);
+    self->cc_log_ms[cc] = now;
+    return true;
+  }
+  return false;
+}
+
+/// **S2c-d**：未映射 CC 每号 1 s 一条（首条立即）。
+bool CcUnmappedLogDue(Plugin* self, int32_t cc) {
+  if (cc < 0 || cc >= 128) return false;
+  const int64_t now = NowMs();
+  if (self->cc_unmapped_ms[cc] < 0 || now - self->cc_unmapped_ms[cc] >= 1000) {
+    self->cc_unmapped_ms[cc] = now;
+    return true;
+  }
+  return false;
 }
 
 #if defined(_WIN32)
@@ -1001,6 +1328,14 @@ void WatchdogThread(Plugin* self) {
       self->engine_ready.store(false, std::memory_order_release);
     }
 #endif
+    // **F-6**：无 GUI（宿主不泵 WM_TIMER）时的运行期排空点 —— 看门狗是非音频线程，
+    // 且与 GUI/deactivate 的排空共用 CAS 认领 ⇒ 多消费者安全。满 256 条丢弃的老问题消失。
+    oulive::GuiFlushLog(&self->gui);
+    // **S2c-0**：CC 镜像置的 pending 在无 GUI 时也能被消费（request_flush 标注 thread-safe、
+    // 仅禁 audio-thread；看门狗满足）。有 GUI 时通常由 WM_TIMER 先消费。
+    if (self->gui.host_flush_pending.exchange(false, std::memory_order_acq_rel)) {
+      oulive::GuiRequestHostFlush(&self->gui);
+    }
     std::this_thread::sleep_for(std::chrono::milliseconds(200));
   }
 }
@@ -1063,6 +1398,9 @@ void PluginDestroy(const clap_plugin_t* plugin) {
 bool PluginActivate(const clap_plugin_t* plugin, double sample_rate, uint32_t min_frames,
                     uint32_t max_frames) {
   auto* self = static_cast<Plugin*>(plugin->plugin_data);
+  // **F-6**：activate 是主线程 ⇒ 排空上一次会话/激活遗留在音频日志环里的诊断
+  // （无 GUI 场景下这是"进入新会话前"的兜底落盘点；运行期另有看门狗 tick）。
+  oulive::GuiFlushLog(&self->gui);
   self->sample_rate = static_cast<uint32_t>(sample_rate);
   self->sample_position.store(0, std::memory_order_relaxed);   // 新一次激活从 0 开始计时
   self->max_host_frames = max_frames;
@@ -1331,6 +1669,15 @@ void PushCc(Plugin* self, int32_t cc, float value, int64_t when) {
   // **K6 S2**：把最近 CC 值记进插件**自持**镜像（UI 显示用；**非引擎查询**）。
   // 音频线程写、UI 线程读（原子）；MIDI 与 UI 两条来源都经这里 ⇒ 显示口径一致。
   oulive::PluginGui::NoteCc(&self->gui, cc, value);
+  // **K6 S2c-0**：CC/UI 命中四旋钮 ⇒ 同步"最后已知值"参数原子（`params.get_value` 与
+  // 屏上滑条一致；宿主自动化读值不再陈旧）。**不改事件环字节**（音路零变化）。
+  const int32_t knob_param = KnobParamForCc(self, cc);
+  if (knob_param >= 0) {
+    float v = value;
+    if (v < 0.0f) v = 0.0f;
+    if (v > 1.0f) v = 1.0f;
+    self->params[knob_param].store(static_cast<double>(v));
+  }
   ou_live_event_t ev{};
   ev.type = OU_LIVE_EV_CC;
   ev.a = cc;              // CC 号
@@ -1343,7 +1690,8 @@ void PushCc(Plugin* self, int32_t cc, float value, int64_t when) {
 // 定义在文件后面（`ParamsFlush` 附近）：这里的事件循环要转发参数变化，需先声明。
 void PushParam(Plugin* self, uint32_t index, double value, int64_t when);
 
-void HandleClapEvent(Plugin* self, const clap_event_header_t* header, int64_t base_time) {
+void HandleClapEvent(Plugin* self, const clap_event_header_t* header, int64_t base_time,
+                     const clap_output_events_t* out) {
   const int64_t when = base_time + static_cast<int64_t>(header->time);
   switch (header->type) {
     case CLAP_EVENT_NOTE_ON: {
@@ -1397,11 +1745,37 @@ void HandleClapEvent(Plugin* self, const clap_event_header_t* header, int64_t ba
           self->gui.AudioLog("[plugin] 收到 CC %u（全部音符关闭）⇒ 通知引擎释放全部发声", d1);  // F-5：环（非文件 I/O）
         } else {
           PushCc(self, d1, d2 / 127.0f, when);   // 参数曲线在引擎侧按 setMapping 解释
-          // 把前若干个 CC 记进日志：真机上"宿主到底发了什么"只能靠它（以前完全看不到 ✗）
-          static std::atomic<uint32_t> logged_cc{0};
-          if (logged_cc.fetch_add(1) < 16) {
+          // **S2c-d**：CC 日志从"进程级前 16 条额度"改为**每号首条 + 变化节流 1 s/条**
+          // ⇒ 长会话里推子仍然可诊断（旧额度耗尽后一条都不打 = owner 误判"CC 没到"）。
+          const bool cc_log_due = CcLogDue(self, d1, d2);
+          if (cc_log_due) {
             self->gui.AudioLog("[plugin] MIDI CC %u = %u（通道 %u）", d1, d2,
                                midi->data[0] & 0x0F);  // F-5：环（非文件 I/O）
+          }
+          // **S2c-0**：CC 入站映射的**出站镜像** —— 命中四旋钮 ⇒ 发对应 param 的
+          // `PARAM_VALUE`（**不带手势**：这不是用户在插件界面上的调节，照 CLAP params.h 的
+          // "MIDI CC 改变参数值"口径）；带 `CLAP_EVENT_DONT_RECORD` 防止宿主把 CC 自动化与
+          // 参数自动化双录（playback 时互相打架）。
+          const int32_t knob_param = KnobParamForCc(self, d1);
+          if (knob_param >= 0) {
+            const double v01 = static_cast<double>(d2) / 127.0;
+            if (PushOutParamEvent(out, static_cast<uint32_t>(knob_param), v01, 0,
+                                  CLAP_EVENT_DONT_RECORD, header->time)) {
+              self->gui.param_out_emitted.fetch_add(1, std::memory_order_relaxed);
+              // 音频线程**不调** request_flush（CLAP 标注 !audio-thread）；置位由主线程补。
+              self->gui.host_flush_pending.store(true, std::memory_order_relaxed);
+              if (cc_log_due) {
+                self->gui.AudioLog("[plugin] CC%u → 参数 %d 出站镜像（DONT_RECORD）", d1, knob_param);
+              }
+            } else {
+              self->gui.param_out_failed.fetch_add(1, std::memory_order_relaxed);
+            }
+          }
+          // **S2c-d**：未映射 CC 也落日志（限流）—— 区分"没收到"与"收到但没去向"。
+          // "[bind] 命中的 CC 原样转发引擎"是既有行为（本函数从不按 kCcMap 过滤）；
+          // 这里只做诊断分类（旋钮 / 歌词选择 / 工程 cc_map 之外的算未映射）。
+          if (!CcMapped(self, d1) && CcUnmappedLogDue(self, d1)) {
+            self->gui.AudioLog("[plugin] CC %u（未映射，丢弃）", d1);
           }
         }
       }
@@ -1417,6 +1791,8 @@ void HandleClapEvent(Plugin* self, const clap_event_header_t* header, int64_t ba
       if (pv->param_id < kParamCount) {
         self->params[pv->param_id].store(pv->value);
         PushParam(self, static_cast<uint32_t>(pv->param_id), pv->value, when);
+        // **S2c-0**：宿主自动化/链接改变参数 ⇒ 面板滑条跟随（§20 的"参数→UI 跟随"）。
+        NoteParamToUi(self, static_cast<uint32_t>(pv->param_id), pv->value);
         static std::atomic<uint32_t> logged_params{0};
         if (logged_params.fetch_add(1) < 8) {
           self->gui.AudioLog("[plugin] 参数事件 param_id=%u value=%.3f（已转发给引擎）",
@@ -1459,6 +1835,11 @@ clap_process_status PluginProcess(const clap_plugin_t* plugin, const clap_proces
       PushCc(self, cc, value, pos);
     });
   }
+
+  // **S2c-0**：UI 动作的 `PARAM_VALUE`/手势在 process 里出站（`out_events` 只在这里/flush 可用）。
+  // 与上面的 P0 排空同一点：引擎 CC 与宿主参数事件在同一个 process 块里成对发生。
+  // 宿主不给 out_events ⇒ 环里的 UI 事件留在原地，等 `params.flush()` 再发（不丢、不崩）。
+  DrainParamOutToHost(self, process->out_events, 0, false);
 
   // **V78：安全网 —— "一个键都没按住，就不该有任何声音"** ✓
   //
@@ -1565,7 +1946,7 @@ clap_process_status PluginProcess(const clap_plugin_t* plugin, const clap_proces
           self->gui.AudioLog("[plugin] 其它事件 type=%u size=%u", header->type, header->size);
         }
       }
-      HandleClapEvent(self, header, pos);
+      HandleClapEvent(self, header, pos, process->out_events);
     }
   }
 
@@ -1801,21 +2182,28 @@ void PushParam(Plugin* self, uint32_t index, double value, int64_t when) {
   if (!self->shm.PushEvent(ev)) self->overruns.fetch_add(1);
 }
 
-void ParamsFlush(const clap_plugin_t* plugin, const clap_input_events_t* in, const clap_output_events_t*) {
+void ParamsFlush(const clap_plugin_t* plugin, const clap_input_events_t* in,
+                 const clap_output_events_t* out) {
   auto* self = static_cast<Plugin*>(plugin->plugin_data);
-  if (!in) return;
-  const uint32_t count = in->size(in);
-  for (uint32_t i = 0; i < count; ++i) {
-    const clap_event_header_t* header = in->get(in, i);
-    if (!header) continue;
-    if (header->type == CLAP_EVENT_PARAM_VALUE) {
-      const auto* pv = reinterpret_cast<const clap_event_param_value_t*>(header);
-      if (pv->param_id < kParamCount) {
-        self->params[pv->param_id].store(pv->value);
-        PushParam(self, static_cast<uint32_t>(pv->param_id), pv->value, self->next_sample_time.load());
+  if (in) {
+    const uint32_t count = in->size(in);
+    for (uint32_t i = 0; i < count; ++i) {
+      const clap_event_header_t* header = in->get(in, i);
+      if (!header) continue;
+      if (header->type == CLAP_EVENT_PARAM_VALUE) {
+        const auto* pv = reinterpret_cast<const clap_event_param_value_t*>(header);
+        if (pv->param_id < kParamCount) {
+          self->params[pv->param_id].store(pv->value);
+          PushParam(self, static_cast<uint32_t>(pv->param_id), pv->value,
+                    self->next_sample_time.load());
+          NoteParamToUi(self, static_cast<uint32_t>(pv->param_id), pv->value);   // S2c-0
+        }
       }
     }
   }
+  // **S2c-0**：UI 动作若等到 `flush()` 才被宿主泵到，就在这条路径把出站环发掉。
+  // （flush 是 [main-thread]；与 process 的音频线程消费用 CAS 认领 ⇒ 并发安全。）
+  DrainParamOutToHost(self, out, 0, true);
 }
 
 const clap_plugin_params_t kParamsExt = {
@@ -1896,7 +2284,9 @@ bool StateLoad(const clap_plugin_t* plugin, const clap_istream_t* stream) {
   {
     std::lock_guard<std::mutex> lock(self->state_mutex);
     if (!lyrics.empty() && !self->lyrics_pinned) self->lyrics = lyrics;
-    if (!cc_map.empty()) self->cc_map = cc_map;
+    // **S2c-b2**：`[bind] knobs=` 显式配置时，歌词表是绑定真值来源 ⇒ 工程状态里的 `cc=` 行
+    // 不得把四旋钮换回旧号（与 `lyrics_pinned` 同精神）。未配置 ⇒ 与 S2b 行为完全一致。
+    if (!cc_map.empty() && !self->knobs_pinned) self->cc_map = cc_map;
     // V69：环境变量若指定了 key switch，就**不被工程状态覆盖**（否则工程里存的 -1 会把它抹掉 ✗）
     if (!self->key_switch_pinned) {
       self->key_switch_low = ks_low;
@@ -1904,6 +2294,12 @@ bool StateLoad(const clap_plugin_t* plugin, const clap_istream_t* stream) {
     }
     if (!voicebank.empty()) self->voicebank = voicebank;
   }
+  if (self->knobs_pinned && !cc_map.empty()) {
+    std::fprintf(stderr,
+                 "[plugin] 状态里的 CC 映射 %zu 条被 [bind] knobs= 压过（绑定以歌词表为准）\n",
+                 cc_map.size());
+  }
+  RebuildMappedCc(self);   // 状态载入可能改了 cc_map ⇒ 刷新"有去向"位图（音频线程读）
   for (size_t i = 0; i < params.size() && i < kParamCount; ++i) self->params[i].store(params[i]);
   std::fprintf(stderr, "[plugin] 状态已载入：歌词 %zu 个、CC 映射 %zu 条\n", lyrics.size(), cc_map.size());
   // 同步给引擎（放后台线程：不在宿主回调里做网络往返）
@@ -1947,17 +2343,12 @@ const clap_plugin_t* FactoryCreate(const clap_plugin_factory_t*, const clap_host
   // 无 GUI 行为路径不受影响（宿主不查 clap.gui ⇒ 这些字段不会被触碰）。
   oulive::GuiInstall(&PluginGuiState, &LogLine);
   self->gui.host = host;
-  // **K6 S2**：把四旋钮定义交给 GUI 模块 —— **等效 CC 号来自 `kCcMap`**（不写死，避免分叉），
-  // 初值来自 `kParams` 默认（未收到 CC 前的显示）。**参数表 / 参数 ID 0..4 零变化**（Q16）。
-  {
-    oulive::GuiKnob knobs[oulive::kGuiKnobCount] = {};
-    for (int i = 0; i < oulive::kGuiKnobCount; ++i) {
-      knobs[i].cc = kCcMap[i].cc;
-      knobs[i].param = kCcMap[i].param;
-      knobs[i].default_value = kParams[kCcMap[i].param].def;
-    }
-    oulive::GuiSetKnobs(&self->gui, knobs, oulive::kGuiKnobCount);
-  }
+  // **K6 S2c-0**：UI 参数事件的插件侧接收器（落 `params[]` + 出站环）。
+  self->gui.param_sink_ctx = self;
+  self->gui.param_sink = &PluginGuiParamSink;
+  // **K6 S2c-b2**：`[bind]` 接线 —— 四旋钮 CC（默认 `kCcMap`，可被 `[bind] knobs=` 换绑）
+  // + 歌词选择 CC 的有效号/映射位图。**参数表 / 参数 ID 0..4 零变化**（Q16）。
+  ApplyBindConfig(self);
   for (int i = 0; i < kParamCount; ++i) self->params[i].store(kParams[i].def);
 
   self->plugin.desc = &kDescriptor;

@@ -52,17 +52,44 @@ constexpr int kGuiKnobCount = 4;  // MVP 四旋钮（Q2；歌词点选排 S4）
 // **S2b / F-5：音频线程日志环** —— 音频线程**零文件 I/O**的出口。
 //
 // 问题（S2 终审 ⚠）：S2 在音频线程 `process()` 的排空回调里直接 `LogLine`（写盘）——
-// 文件 I/O 落在音频线程上。本环把音频线程的诊断**只**写成定长记录（无锁、无分配、无系统
-// 调用），由**主线程**（GUI `WM_TIMER` / `gui->destroy` / 插件 `deactivate`）排空后经
-// `LogLine` 落盘。生产者 = 音频线程；消费者 = 宿主 main-thread（SPSC）。
-// 判据：**音频线程代码内零文件 I/O**（`AudioLog` 只做 `vsnprintf` 到栈/环，不 fopen）。
-// 队满丢弃并计数（**绝不影响音路**，纯诊断；主线程排空时把丢弃数一并落盘）。
+// 文件 I/O 落在音频线程上。本环把音频线程的诊断**只**写成定长记录（本层无锁、无显式分配、
+// 无文件 I/O），由**主线程 / 看门狗线程**（GUI `WM_TIMER` / `gui->destroy` / 插件
+// `activate`·`deactivate` / 看门狗 200 ms tick，F-6）排空后经 `LogLine` 落盘。
+// 生产者 = 音频线程（单生产者）；消费者可有多个（SPSC 语义 + `read` 的 CAS 认领 ⇒ 多消费者安全）。
+// 判据：**音频线程代码内零文件 I/O**（`AudioLog` 只做 `vsnprintf` 到环，不 fopen）。
+//
+// **措辞收紧（F-6，诚实表述）**：`vsnprintf` 是 CRT 调用，其内部实现可能取 locale 锁或使用
+// 线程局部缓冲 —— 本环只承诺"**本层**无显式分配、无我们自己的锁、无文件 I/O"，**不承诺**
+// "CRT 内部也零锁零分配"。音路（事件环/音频读）不经本环，诊断丢弃也只计数，绝不影响音频。
+// 队满丢弃并计数（主线程排空时把丢弃数一并落盘）。
 // ---------------------------------------------------------------------------
 constexpr uint32_t kAudioLogCapacity = 256;  // 必须是 2 的幂
 constexpr uint32_t kAudioLogMsgLen = 384;    // 单条上限（超长截断，NUL 结尾）
 struct AudioLogRec {
   char msg[kAudioLogMsgLen] = {};
 };
+
+// ---------------------------------------------------------------------------
+// **S2c-0：出站参数事件环** —— `clap_output_events` 只能在 `process()` / `params.flush()`
+// 里使用，而 UI 动作发生在宿主 main-thread 的窗口过程里。所以 UI 动作先把
+// `PARAM_VALUE` / `PARAM_GESTURE_BEGIN|END` 写进这个定长环（**唯一生产者 = main-thread**），
+// 再由 `process()`（音频线程）或 `params.flush()`（主线程）认领并 `try_push` 给宿主。
+//
+// 消费者可能有两个（process 与 flush 并发）⇒ 认领用 `param_out_read` 的 CAS，且**先拷贝
+// 槽位再认领**（认领会释放槽位，生产者可能立刻复用）。队满丢弃并计数（纯宿主通知，
+// 不影响音路/引擎；宿主侧最多丢一次自动化点）。
+// ---------------------------------------------------------------------------
+struct GuiParamEvent {
+  uint32_t param = 0;   // CLAP 参数 id（0..4；UI 四旋钮 = kCcMap 的 param）
+  double value = 0.0;   // 0..1（kind=value 时有效）
+  uint32_t kind = 0;    // 0 = PARAM_VALUE，1 = GESTURE_BEGIN，2 = GESTURE_END
+  uint32_t flags = 0;   // CLAP 事件 flags（CC 入站镜像用 CLAP_EVENT_DONT_RECORD）
+};
+constexpr uint32_t kGuiParamOutCapacity = 256;  // 必须是 2 的幂
+
+// **S2c-0**：main-thread → plugin 的参数事件接收器（插件侧落 `params[]` 原子 + 入环）。
+// `ctx` = `Plugin*`（plugin.cpp 提供实现；本头文件无需看见 `struct Plugin`）。
+using GuiParamSinkFn = void (*)(void* ctx, uint32_t param, double value, int32_t kind);
 
 struct PluginGui {
   PluginGui() {
@@ -116,15 +143,31 @@ struct PluginGui {
   std::atomic<uint64_t> cc_dropped{0};  // 队满丢弃（**不影响音路**，仅诊断）
   std::atomic<int32_t> last_cc[128];    // 最近自持 CC 原始值 0..127；-1 = 未收到过
 
+  // ---- S2c-0：出站参数链（UI main-thread 生产；process/flush 认领并 try_push）----
+  GuiParamEvent param_out[kGuiParamOutCapacity] = {};
+  std::atomic<uint32_t> param_out_write{0};
+  std::atomic<uint32_t> param_out_read{0};
+  std::atomic<uint64_t> param_out_dropped{0};
+  std::atomic<uint64_t> param_out_emitted{0};  // 已成功交给宿主（诊断）
+  std::atomic<uint64_t> param_out_failed{0};   // 宿主 out_events 为 null / try_push 失败
+  void* param_sink_ctx = nullptr;              // = `Plugin*`
+  GuiParamSinkFn param_sink = nullptr;
+
+  // ---- S2c-0 / F-6：宿主 params 扩展（request_flush，主线程调用；缺失即跳过）----
+  std::atomic<bool> host_flush_pending{false};  // 音频线程置位；主线程（WM_TIMER）消费
+  std::atomic<uint64_t> flush_requests{0};      // 实际调用 request_flush 次数（诊断）
+  std::atomic<uint64_t> flush_unavailable{0};   // 宿主未给 params/request_flush（失效安全）
+
   // ---- S2b / F-5：音频线程日志环（音频写、主线程读；零文件 I/O）----
   AudioLogRec audio_log[kAudioLogCapacity] = {};
   std::atomic<uint32_t> audio_log_write{0};    // 音频线程生产位
-  std::atomic<uint32_t> audio_log_read{0};     // 主线程消费位
+  std::atomic<uint32_t> audio_log_read{0};     // 排空方消费位（CAS 认领 ⇒ 多消费者安全）
   std::atomic<uint64_t> audio_log_posted{0};   // 累计入环（诊断）
   std::atomic<uint64_t> audio_log_dropped{0};  // 队满丢弃（**不影响音路**，仅诊断）
-  uint64_t audio_log_flushed = 0;              // 主线程私有：累计已落盘条数
+  std::atomic<uint64_t> audio_log_flushed{0};  // 累计已落盘条数（多排空点共享）
 
-  /// **音频线程**日志出口（**零文件 I/O**、无锁、无分配）：把一行格式化文本写进定长环。
+  /// **音频线程**日志出口（**零文件 I/O**）：把一行格式化文本写进定长环。
+  /// 本层无锁、无显式分配；`vsnprintf` 属 CRT（其内部开销不在本层承诺范围内）。
   /// 队满丢弃并计数。**绝不允许**在此函数里 fopen/fwrite/LogLine。
   void AudioLog(const char* fmt, ...) {
     const uint32_t w = audio_log_write.load(std::memory_order_relaxed);
@@ -142,19 +185,64 @@ struct PluginGui {
     audio_log_posted.fetch_add(1, std::memory_order_relaxed);
   }
 
-  /// **主线程**排空（**单消费者**）：对每条文本回调 `fn(msg)`；返回本次排空条数。
+  /// **排空**（多消费者安全）：先**拷贝**槽位，再用 CAS 认领；对每条文本回调 `fn(msg)`。
+  /// 返回本次排空条数。拷贝必须先于认领（认领释放槽位后生产者可能立刻复用）。
   template <typename Fn>
   uint32_t DrainAudioLog(Fn&& fn) {
-    uint32_t r = audio_log_read.load(std::memory_order_relaxed);
-    const uint32_t w = audio_log_write.load(std::memory_order_acquire);
     uint32_t n = 0;
-    while (r != w) {
-      fn(audio_log[r & (kAudioLogCapacity - 1)].msg);
-      ++r;
+    for (;;) {
+      uint32_t r = audio_log_read.load(std::memory_order_relaxed);
+      if (r == audio_log_write.load(std::memory_order_acquire)) break;
+      const AudioLogRec local = audio_log[r & (kAudioLogCapacity - 1)];
+      if (!audio_log_read.compare_exchange_weak(r, r + 1, std::memory_order_acq_rel,
+                                                std::memory_order_relaxed)) {
+        continue;
+      }
+      fn(local.msg);
       ++n;
     }
-    if (n != 0) audio_log_read.store(r, std::memory_order_release);
     return n;
+  }
+
+  /// **出站参数事件**：UI（main-thread，唯一生产者）入环。队满丢弃并计数。
+  bool PushParamEvent(uint32_t param, double value, uint32_t kind, uint32_t flags = 0) {
+    const uint32_t w = param_out_write.load(std::memory_order_relaxed);
+    const uint32_t r = param_out_read.load(std::memory_order_acquire);
+    if (w - r >= kGuiParamOutCapacity) {
+      param_out_dropped.fetch_add(1, std::memory_order_relaxed);
+      return false;
+    }
+    GuiParamEvent& e = param_out[w & (kGuiParamOutCapacity - 1)];
+    e.param = param;
+    e.value = value;
+    e.kind = kind;
+    e.flags = flags;
+    param_out_write.store(w + 1, std::memory_order_release);
+    return true;
+  }
+
+  /// **出站参数事件排空**（process / flush 两个消费者；CAS 认领 ⇒ 并发安全）。
+  template <typename Fn>
+  uint32_t DrainParamEvents(Fn&& fn) {
+    uint32_t n = 0;
+    for (;;) {
+      uint32_t r = param_out_read.load(std::memory_order_relaxed);
+      if (r == param_out_write.load(std::memory_order_acquire)) break;
+      const GuiParamEvent local = param_out[r & (kGuiParamOutCapacity - 1)];
+      if (!param_out_read.compare_exchange_weak(r, r + 1, std::memory_order_acq_rel,
+                                                std::memory_order_relaxed)) {
+        continue;
+      }
+      fn(local);
+      ++n;
+    }
+    return n;
+  }
+
+  /// UI（main-thread）把一个参数动作交给插件侧接收器（落 `params[]` + 入出站环）。
+  /// `kind`：0 = 值变化，1 = 手势开始，2 = 手势结束。未登记接收器 ⇒ no-op（无 GUI 语义）。
+  void EmitParam(uint32_t param, double value, int32_t kind) {
+    if (param_sink) param_sink(param_sink_ctx, param, value, kind);
   }
 
   /// UI（main-thread）入队一个 CC。队满丢弃并计数（**绝不阻塞 UI、绝不分配**）。
@@ -229,7 +317,12 @@ const clap_plugin_gui_t* GuiExtensionTable();
 void GuiRelease(PluginGui* gui);
 
 // **S2b / F-5**：主线程排空音频线程日志环（`AudioLog` 的消费者），经 `LogLine` 落盘。
-// 调用点 = GUI `WM_TIMER` / `gui->destroy` / 插件 `deactivate`（全是主线程）。
+// 调用点 = GUI `WM_TIMER` / `gui->destroy` / 插件 `activate`·`deactivate` / 看门狗 tick（全非音频线程）。
 void GuiFlushLog(PluginGui* gui);
+
+// **S2c-0**：向宿主请求一次 `params.flush()`（CLAP params.h 场景 III）。
+// **只能在主线程 / 非音频线程调用**（CLAP 标注 `[thread-safe, !audio-thread]`）；
+// 宿主未提供 `clap_host_params.request_flush` ⇒ 静默跳过（失效安全，计数进 `flush_unavailable`）。
+void GuiRequestHostFlush(PluginGui* gui);
 
 }  // namespace oulive

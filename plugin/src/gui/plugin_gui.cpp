@@ -115,15 +115,15 @@ constexpr COLORREF kColTitle = RGB(228, 231, 236);
 /// 队列积压的丢弃数一并说明（诊断；**不影响音路**）。
 void FlushAudioLog(PluginGui* gui) {
   if (!gui || !g_log_fn) return;
-  // 环里存的是**原始文本**（音频线程已格式化），这里只负责落盘（主线程 ⇒ 允许文件 I/O）。
+  // 环里存的是**原始文本**（音频线程已格式化），这里只负责落盘（非音频线程 ⇒ 允许文件 I/O）。
   const uint32_t n = gui->DrainAudioLog([](const char* msg) { g_log_fn("%s", msg); });
-  gui->audio_log_flushed += n;
+  gui->audio_log_flushed.fetch_add(n, std::memory_order_relaxed);
   const uint64_t dropped = gui->audio_log_dropped.load(std::memory_order_relaxed);
   if (dropped > 0) {
-    static uint64_t reported = 0;
-    if (dropped != reported) {
-      reported = dropped;
-      g_log_fn("[plugin] 音频线程日志丢弃累计 %llu 条（主线程未及时排空；纯诊断）",
+    static std::atomic<uint64_t> reported{0};
+    uint64_t prev = reported.load(std::memory_order_relaxed);
+    if (dropped != prev && reported.compare_exchange_weak(prev, dropped)) {
+      g_log_fn("[plugin] 音频线程日志丢弃累计 %llu 条（排空不及时；纯诊断）",
                static_cast<unsigned long long>(dropped));
     }
   }
@@ -265,31 +265,49 @@ LRESULT CALLBACK GuiWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_HSCROLL: {
       // **S2 控制链**：宿主拖动/键盘操作系统 TRACKBAR ⇒ 我们在这里把它翻译成**等效 CC**，
       // 入 P0 小环（UI→音频线程），由音频线程调用既有 `PushCc`（零新增音路）。
+      // **S2c-0**：同一动作点还把 `PARAM_VALUE` + 拖动起止手势交给出站环（宿主自动化
+      // / FL 的 Last tweaked 才有目标）；并请宿主 `params.flush()`（CLAP params.h 场景 III）。
       if (!gui || !gui->controls_created) break;
       HWND track = reinterpret_cast<HWND>(lp);
       if (!track) break;
       const int idx = GetDlgCtrlID(track) - kIdKnobTrackBase;
       if (idx < 0 || idx >= gui->knob_count) break;
       const int code = LOWORD(wp);
-      if (code == TB_THUMBTRACK) gui->dragging = true;
-      if (code == TB_ENDTRACK) gui->dragging = false;
       const int pos = static_cast<int>(SendMessageA(track, TBM_GETPOS, 0, 0));
       const int32_t cc = gui->knobs[idx].cc;
+      const uint32_t param = gui->knobs[idx].param;
+      // 拖动**起止边沿**：TB_THUMBTRACK 首次 = 手势开始；TB_ENDTRACK = 手势结束。
+      // 必须有这个包裹 —— CLAP params.h 场景 III 明示"用户调节时要标出 gesture"。
+      const bool gesture_begin = (code == TB_THUMBTRACK && !gui->dragging);
+      const bool gesture_end = (code == TB_ENDTRACK && gui->dragging);
+      if (code == TB_THUMBTRACK) gui->dragging = true;
+      if (code == TB_ENDTRACK) gui->dragging = false;
       // **去重/合并（U-5）**：值没变就不发（`TB_ENDTRACK` 与 `TB_THUMBTRACK` 同值 ⇒ 只发一次；
       // 拖动时也只有真正跨格才发）⇒ 事件环不会被拖动刷爆。
-      if (pos != gui->last_sent[idx]) {
+      const bool changed = pos != gui->last_sent[idx];
+      if (gesture_begin) gui->EmitParam(param, 0.0, 1);   // GESTURE_BEGIN
+      if (changed) {
         gui->last_sent[idx] = pos;
         const float value = static_cast<float>(pos) / 127.0f;
         PluginGui::NoteCc(gui, cc, value);  // 本地回显（显示）
+        gui->EmitParam(param, value, 0);    // S2c-0：PARAM_VALUE 出站（process/flush 发出）
         gui->PushCcCommand(cc, value);      // P0：交给音频线程 → 既有 PushCc
       }
+      if (gesture_end) gui->EmitParam(param, 0.0, 2);     // GESTURE_END
       SetKnobValueText(gui, idx, pos);
+      // 只在真的产生了事件时请求 flush（避免空转）。主线程调用，符合 CLAP 线程标注。
+      if (gesture_begin || changed || gesture_end) GuiRequestHostFlush(gui);
       return 0;
     }
     case WM_TIMER:
       if (wp == kTimerRefresh) {
         RefreshAllKnobs(gui);
         FlushAudioLog(gui);  // **F-5**：主线程周期性排空音频线程日志环（音频线程零文件 I/O）
+        // **S2c-0**：CC 入站镜像是由**音频线程**发出的；它只置位 pending（音频线程禁调
+        // request_flush），由这里的主线程补一次请求（宿主未给扩展 ⇒ 静默跳过）。
+        if (gui && gui->host_flush_pending.exchange(false, std::memory_order_acq_rel)) {
+          GuiRequestHostFlush(gui);
+        }
       }
       return 0;
     case WM_ERASEBKGND: {
@@ -738,7 +756,19 @@ void GuiSetKnobs(PluginGui* gui, const GuiKnob* knobs, int count) {
   for (int i = 0; i < kGuiKnobCount; ++i) {
     gui->knobs[i] = (i < count && knobs) ? knobs[i] : GuiKnob{};
     if (i >= count) gui->knobs[i].cc = -1;
+    gui->last_sent[i] = -1;   // 换绑（[bind] knobs / 状态载入）后重新允许发送
   }
+#ifdef _WIN32
+  // 控件已建（运行中换绑）⇒ 立即刷新标签里的 CC 号，不必等重开面板。
+  if (gui->hwnd && gui->controls_created) {
+    for (int i = 0; i < gui->knob_count; ++i) {
+      char name[64];
+      std::snprintf(name, sizeof(name), "%s (%d)", KnobName(gui->knobs[i].param),
+                    static_cast<int>(gui->knobs[i].cc));
+      SetDlgItemTextA(static_cast<HWND>(gui->hwnd), kIdKnobNameBase + i, name);
+    }
+  }
+#endif
 }
 
 const clap_plugin_gui_t* GuiExtensionTable() { return &kGuiExt; }
@@ -760,6 +790,22 @@ void GuiFlushLog(PluginGui* gui) {
 #else
   (void)gui;
 #endif
+}
+
+void GuiRequestHostFlush(PluginGui* gui) {
+  if (!gui || !gui->host || !gui->host->get_extension) return;
+  // 宿主 params 扩展（CLAP 1.x 六元组）。多数宿主都会给；没有就跳过（失效安全）。
+  const auto* hp =
+      static_cast<const clap_host_params_t*>(gui->host->get_extension(gui->host, CLAP_EXT_PARAMS));
+  if (!hp || !hp->request_flush) {
+    gui->flush_unavailable.fetch_add(1, std::memory_order_relaxed);
+    return;
+  }
+  hp->request_flush(gui->host);
+  const uint64_t n = gui->flush_requests.fetch_add(1, std::memory_order_relaxed) + 1;
+  if (n == 1) {
+    GuiLog("[plugin] gui: 已请求宿主 params.flush()（clap_host_params.request_flush；后续仅计数）");
+  }
 }
 
 }  // namespace oulive
