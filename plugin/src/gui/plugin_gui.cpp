@@ -10,11 +10,15 @@
 //      `PushCc` 发**等效 CC 事件**（`plugin.cpp`）。**不碰** shm 新通道 / rack / 协议 / 引擎；
 //      **参数表 / 参数 ID 0..4 零变化**（Q16）；
 //   ④ 显示值 = 插件**自持**的最近 CC 值（`PluginGui::last_cc` 镜像；**非引擎查询**）。
+//   ⑤ **S3 状态行**：页脚上方一行，显示 `engine: live|idle|off | lyrics: N | CC d/d/d/d | xruns: N`
+//      —— 数据来自 plugin.cpp 的只读 provider（全部插件自持值；零协议新增，Q4）。
 //
 // 线程：全部回调都是 CLAP `[main-thread]`；窗口过程由宿主（FL/Fruity Wrapper）的
-// 窗口泵派发。本文件**从不**直接写事件环、**从不**触碰音频线程 / shm / rack（S1/S2 线程纪律）。
+// 窗口泵派发。本文件**从不**直接写事件环、**从不**触碰音频线程 / rack（S1/S2 线程纪律）。
+// **S3**：状态行只读 provider（插件自持原子 + shm header 心跳的原子读）；零 I/O / 零锁 / 零阻塞。
 #include "plugin_gui.h"
 
+#include <chrono>
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
@@ -53,13 +57,19 @@ constexpr int kLabelW = 92;        // 标签列宽（右对齐）
 constexpr int kValueW = 56;        // 数值列宽（右对齐、固定字宽输出）
 constexpr int kColGap = 6;         // 列间空隙
 constexpr int kFooterH = 16;       // 页脚 mode 行高
+constexpr int kStatusH = 16;       // **S3**：状态区行高（页脚正上方一行，小字）
 constexpr int kStaticH = 18;       // 标签/数值静文字高度（行内垂直居中）
 constexpr int kTrackH = 22;        // 滑条高度（行内垂直居中）
+
+// **S3 状态区窗口**（UI 线程私有判定；纯显示，不影响任何音路/协议）
+constexpr int64_t kStatusAudioWindowMs = 1500;  // "最近 process 有声"窗口
+constexpr int64_t kStatusNoteTailMs = 2000;     // 松键后的尾巴（< 30 s "闲置"判据）
 
 // 控件 id
 constexpr int kIdTitle = 1001;
 constexpr int kIdBuild = 1002;             // 版本/build 行（S2b 标题第二行）
 constexpr int kIdMode = 1003;              // 页脚诊断行（embedded/floating）
+constexpr int kIdStatus = 1004;            // **S3**：状态区（engine/lyrics/CC/xruns）
 constexpr int kIdKnobNameBase = 1100;      // 1100..1103
 constexpr int kIdKnobValueBase = 1110;     // 1110..1113
 constexpr int kIdKnobTrackBase = 1120;     // 1120..1123
@@ -151,15 +161,18 @@ void LayoutChildren(PluginGui* gui) {
 
   const int rows_top = M + kTitleNameH + kTitleBuildH + 8;
   const int footer_top = h - M - kFooterH;
+  // **S3**：状态区占页脚正上方一行；四旋钮块在标题与状态区之间居中（尺寸 360×240 不变）。
+  const int status_top = footer_top - kStatusH;
+  const int rows_bottom = status_top - 6;
 
   const int rows = gui->knob_count > 0 ? gui->knob_count : 0;
   if (rows > 0) {
     int row_h = kRowH;
-    int avail = footer_top - rows_top - 6;
+    int avail = rows_bottom - rows_top;
     if (avail < rows * 20) row_h = 20;   // 极小面板：压缩行高（不重叠、不越界）
     const int block_h = rows * row_h;
     int y0 = rows_top;
-    if (avail > block_h) y0 = rows_top + (avail - block_h) / 2;   // 行块在标题与页脚之间居中
+    if (avail > block_h) y0 = rows_top + (avail - block_h) / 2;   // 行块在标题与状态区之间居中
     if (y0 < rows_top) y0 = rows_top;
 
     const int track_x = M + kLabelW + kColGap;
@@ -177,6 +190,7 @@ void LayoutChildren(PluginGui* gui) {
         MoveWindow(v, value_x, cy - kStaticH / 2, kValueW, kStaticH, TRUE);
     }
   }
+  if (HWND s = GetDlgItem(hwnd, kIdStatus)) MoveWindow(s, M, status_top, w - 2 * M, kStatusH, TRUE);
   if (HWND m = GetDlgItem(hwnd, kIdMode)) MoveWindow(m, M, h - M - kFooterH, w - 2 * M, kFooterH, TRUE);
 }
 
@@ -242,6 +256,48 @@ void RefreshAllKnobs(PluginGui* gui) {
   }
 }
 
+/// **S3**：状态区刷新（**只读插件自持值**；零文件 I/O / 零锁 / 零阻塞 / 零分配）。
+///
+/// 判定（逐字对应 docs/07 §11.7 的字段语义表）：
+///   · `off`  = 共享内存未打开（本次会话还没 activate / 创建失败）；
+///   · `live` = shm 开 + 引擎心跳新鲜 + 最近 1.5 s 有"有声块"推进 + 最近 2 s 在演奏
+///              （有键按住，或刚起音）；
+///   · `idle` = 其余（引擎空闲退出/被杀、宿主停止供块、只是没在弹）。
+/// 数据全部来自 `status_fn`（plugin.cpp：只读原子），**不查询引擎、不解析新协议**（Q4 裁定）。
+int64_t UiNowMs() {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(
+             std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+void RefreshStatus(PluginGui* gui) {
+  if (!gui || !gui->status_created || !gui->status_fn) return;
+  GuiStatus st{};
+  gui->status_fn(gui->status_ctx, &st);   // 只读自持值（原子/锁自由）
+  const int64_t now = UiNowMs();
+  if (st.audio_blocks != gui->status_prev_blocks) {
+    gui->status_prev_blocks = st.audio_blocks;
+    gui->status_last_audio_ms = now;
+  }
+  if (st.notes_on != gui->status_prev_notes_on) {
+    gui->status_prev_notes_on = st.notes_on;
+    gui->status_last_note_ms = now;
+  }
+  if (st.active_notes > 0) gui->status_last_note_ms = now;   // 持续按住 = 持续在演奏
+  const bool audio_recent = gui->status_last_audio_ms != 0 &&
+                            now - gui->status_last_audio_ms <= kStatusAudioWindowMs;
+  const bool note_recent = gui->status_last_note_ms != 0 &&
+                           now - gui->status_last_note_ms <= kStatusNoteTailMs;
+  const char* engine = "off";
+  if (st.shm_open) engine = (st.engine_alive && audio_recent && note_recent) ? "live" : "idle";
+
+  char buf[192];
+  std::snprintf(buf, sizeof(buf), "engine: %s | lyrics: %u | CC %d/%d/%d/%d | xruns: %llu", engine,
+                st.lyrics, static_cast<int>(st.knob_cc[0]), static_cast<int>(st.knob_cc[1]),
+                static_cast<int>(st.knob_cc[2]), static_cast<int>(st.knob_cc[3]),
+                static_cast<unsigned long long>(st.xruns));
+  SetDlgItemTextA(static_cast<HWND>(gui->hwnd), kIdStatus, buf);
+}
+
 /// 通知宿主"浮窗被用户关了"（CLAP `clap_host_gui.closed`；只有 floating 有意义）。
 void NotifyHostClosed(PluginGui* gui, bool was_destroyed) {
   if (!gui || !gui->host || !gui->host->get_extension) return;
@@ -302,6 +358,7 @@ LRESULT CALLBACK GuiWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_TIMER:
       if (wp == kTimerRefresh) {
         RefreshAllKnobs(gui);
+        RefreshStatus(gui);  // **S3**：状态区（只读自持值；provider 零 I/O）
         FlushAudioLog(gui);  // **F-5**：主线程周期性排空音频线程日志环（音频线程零文件 I/O）
         // **S2c-0**：CC 入站镜像是由**音频线程**发出的；它只置位 pending（音频线程禁调
         // request_flush），由这里的主线程补一次请求（宿主未给扩展 ⇒ 静默跳过）。
@@ -428,7 +485,12 @@ void DestroyGui(PluginGui* gui) {
   gui->created = false;
   gui->visible = false;
   gui->controls_created = false;
+  gui->status_created = false;
   gui->dragging = false;
+  gui->status_prev_blocks = 0;
+  gui->status_prev_notes_on = 0;
+  gui->status_last_audio_ms = 0;
+  gui->status_last_note_ms = 0;
   for (int i = 0; i < kGuiKnobCount; ++i) gui->last_sent[i] = -1;
 }
 
@@ -565,15 +627,25 @@ bool GuiCreate(const clap_plugin_t* plugin, const char* api, bool is_floating) {
     SetKnobValueText(gui, i, pos);
   }
 
+  // **S3 状态区**：页脚正上方一行小字（engine / lyrics / CC / xruns）。**只读显示**，
+  // 数据由 plugin.cpp 的 provider 提供（插件自持值；零协议新增）。
+  HWND h_status = CreateStatic(hwnd, kIdStatus, "", StaticStyle(false));
+  ApplyFont(h_status, gui->font_small);
+  gui->status_created = h_status != nullptr;
+
   HWND h_mode = CreateStatic(hwnd, kIdMode, "", StaticStyle(false));
   ApplyFont(h_mode, gui->font_small);
   gui->controls_created = gui->knob_count > 0;
   SetModeLine(gui);
   LayoutChildren(gui);
+  RefreshStatus(gui);   // 首帧即有内容（不等第一次 WM_TIMER）
 
   // 定时刷新自持 CC 显示（宿主手发 MIDI CC 也经 `PushCc` 进镜像 ⇒ 滑条会跟随）。
   // **F-5**：同一 WM_TIMER 也是音频线程日志环的主线程排空点（音频线程零文件 I/O）。
-  if (gui->controls_created) gui->timer_id = SetTimer(hwnd, kTimerRefresh, kRefreshMs, nullptr);
+  // **S3**：状态区与旋钮共用这一个 120 ms 定时器（统一刷新，不新增定时器）。
+  if (gui->controls_created || gui->status_created) {
+    gui->timer_id = SetTimer(hwnd, kTimerRefresh, kRefreshMs, nullptr);
+  }
 
   gui->created = true;
   GuiLog("[plugin] gui: create OK (is_floating=%d, hwnd=%p, knobs=%d, class=%s, GDI %lu)",
@@ -768,10 +840,18 @@ void GuiSetKnobs(PluginGui* gui, const GuiKnob* knobs, int count) {
       SetDlgItemTextA(static_cast<HWND>(gui->hwnd), kIdKnobNameBase + i, name);
     }
   }
+  // **S3**：状态区的绑定摘要同源刷新（`CC 1/11/2/4` ⇒ 换绑后立即变）。
+  if (gui->hwnd && gui->status_created) RefreshStatus(gui);
 #endif
 }
 
 const clap_plugin_gui_t* GuiExtensionTable() { return &kGuiExt; }
+
+void GuiSetStatusProvider(PluginGui* gui, void* ctx, GuiStatusFn fn) {
+  if (!gui) return;
+  gui->status_ctx = ctx;
+  gui->status_fn = fn;
+}
 
 void GuiRelease(PluginGui* gui) {
 #ifdef _WIN32

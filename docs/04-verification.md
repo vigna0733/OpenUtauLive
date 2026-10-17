@@ -4717,3 +4717,117 @@ CRT 调用（内部可能有 locale 锁/线程局部缓冲），不再声称"CRT
 `smoke-default.log` / `smoke-bind.log`；K 锚 `artifacts/k6s2c/reg.ps1` + raw
 `artifacts/k6s2c/k6s2c-reg-*.txt` + `k6s2c-classic.wav`；文档 `docs/07` §11.6 + 本 V126
 （含 **偏差表 v37**）。
+
+---
+
+## V127 ｜ K6 S3：**状态显示**（`engine: live/idle/off` + `lyrics: N` + `CC 绑定摘要` + `xruns: N`）—— **S3 批**
+
+**依据**：`tasks/K6-插件UI.md` **§15-Q4**（状态显示 MVP = **插件自持值**；**不做**引擎 `stats` 轮询 / 协议扩展 / 快照块接线）+ **§15-Q2**（MVP 控件 = 四旋钮 + 状态显示）+ §23 `NEXT` + `artifacts/k6-design-proposal.md` §5-P2/P3/P4a（"最小化新增通道"原则）。基线 HEAD **`ca65163`**（S2c-0 关单；状态板 `988bc56` 只改任务书）。
+**落点**：`plugin/src/gui/plugin_gui.{h,cpp}` + `plugin/src/plugin.cpp`；**`plugin/src` 之外零 diff**（`engine/` `shared/` `tools/` `scripts/` `kernels/`、`docs/10/11/12`、**`plugin/CMakeLists.txt` 全空**）。**F-2 申报**：`plugin_gui.cpp` 基线 **811 行**（S2c 关单时已 > ~800）→ 本批 **891 行**（`plugin_gui.h` 328 → 376）；S3 **不拆新文件**（F-2 的新源文件白名单属 **S4 开批**且需预先申报）⇒ **CMakeLists 保持零 diff**。
+
+### 1. 状态行（一行，页脚正上方；**不破 Q3 定案外观**）
+
+```text
+engine: live | lyrics: 3 | CC 1/11/2/4 | xruns: 0
+mode: embedded
+```
+
+- 尺寸仍 **360×240**（不加高、不加宽）：四旋钮行块在"标题两行 ↔ 状态行"之间重新居中；状态行占页脚上方 16 px。
+- 沿用 S2b 规范（D129）：边距 10、`Segoe UI` **8pt** 小字、`SS_ENDELLIPSIS | SS_NOPREFIX` 省略号兜底、暗底（`WM_CTLCOLORSTATIC` 透明背景）。文案 **ASCII-only**（`SetDlgItemTextA` 按 ANSI 代码页解释窄串）。
+- 控件 = **系统 `STATIC`**（新 id `1004`），`create` 建 / `DestroyWindow` 随父窗销毁 ⇒ GDI/USER 对账见 §5。
+
+### 2. 字段 × 数据来源（**逐字段 = 插件自持**；Q4 裁定，协议零新增）
+
+| 字段 | 文案 | 来源（代码） | 来源性质 | 刷新 |
+|---|---|---|---|---|
+| 引擎在线 | `engine: live \| idle \| off` | `Plugin::shm.IsOpen()` + `shm.IsEngineAlive(now,2000)`（`engine_link.h:54`，`OU_LIVE_LOAD` 原子读）+ `Plugin::process_audio_blocks` / `active_notes` / `notes_on_total` 原子计数 | **插件自持**（共享内存 header 心跳；**非** `stats` 查询、**非**新协议、**非**长连接） | GUI `WM_TIMER` 120 ms |
+| 歌词表规模 | `lyrics: N` | `Plugin::lyrics_count`（`std::atomic<uint32_t>` 镜像） | **插件自持**；值 == `setLyrics` 推送侧 `self->lyrics.size()`（构造 / `StateLoad` 换表后更新） | 同上 |
+| 绑定摘要 | `CC d/d/d/d` | `Plugin::knob_cc[4]`（S2c-b2 **单一数据源**；`[bind] knobs=` 换绑后即实际值） | **插件自持**（参数/UI/引擎 `setMapping` 三处同源） | 同上 + `GuiSetKnobs` 即时 |
+| 欠载计数 | `xruns: N` | `Plugin::underruns`（**进程级**；与 process 诊断行"欠载"同源） | **插件自持**（音频线程计数，UI 原子读） | 同上 |
+
+> **明确不做**（Q4）：引擎 `stats` 请求/响应、控制面长连接、`errors/renderProgress` 通知、参数快照块（`ReadParams`）接线。classic/new 核标识（P6a）不在本批（需 `stats` 近似——属 v2，避免为显示引入协议/连接）。
+
+### 3. 三态判定（**D133**）
+
+| 状态 | 判据（全部自持值） |
+|---|---|
+| `off` | `!shm.IsOpen()` —— 本次会话还没 `activate`（或共享内存创建失败） |
+| `live` | shm 开 **且** 心跳新鲜（≤ 2000 ms）**且** 最近 **1.5 s** 有"有声块"推进（`process_audio_blocks` 增长）**且** 最近 **2 s** 在演奏（`active_notes > 0` 或 `notes_on_total` 增长） |
+| `idle` | 其余：引擎空闲退出/被杀/重启失败、宿主停止供块、或只是没在弹（> 2 s 无起音且无按住） |
+
+- **"演奏 → live / 闲置 → idle"**：空闲（无起音、无按住）超过 2 s 即回 `idle`，即使引擎仍在送静音块。
+- **"拔掉引擎 → idle"**：心跳过期即 `idle`（不崩、不空白）；若看门狗重启成功，下一次演奏会回 `live`（既有自愈行为，V43）。
+- 三态都以**同一行**显示，不新增窗口/弹窗；`mode:` 页脚语义不变。
+
+### 4. 刷新数据流（**D134**；音频线程不被 UI 触碰）
+
+```text
+音频线程（process）                        主线程（GUI WM_TIMER 120 ms）
+  ├─ process_audio_blocks.fetch_add(relaxed) ─┐
+  ├─ underruns.fetch_add(relaxed)             │   （relaxed：纯显示，不建立音路次序）
+  ├─ active_notes / notes_on_total (atomic)   │
+  ├─ PluginGui::NoteCc → last_cc (atomic)     │
+  └─ 事件环 / PushCc / PushParam（**本批零改动**）
+                                              ▼
+                        PluginGuiStatus(Plugin*, GuiStatus*)   ← 全部字段：relaxed 原子读
+                          · lyrics_count.load(relaxed)
+                          · knob_cc[i].load(relaxed)
+                          · shm.IsEngineAlive(...)（OU_LIVE_LOAD 原子读）
+                          · 无 fopen / LogLine / mutex / Sleep / 阻塞等待
+                                              ▼
+                        RefreshStatus（plugin_gui.cpp）
+                          纯算术 + snprintf + SetDlgItemTextA（本窗口消息）
+                          ⇒ STATIC #1004 文案
+```
+
+- **统一刷新点**：复用既有 **120 ms** `WM_TIMER`（S2c-a），不新增定时器；同一 tick 顺序 = 旋钮回显 → 状态行 → 音频日志环排空（F-5）。
+- **UI 线程只读自持变量**：与音频线程共享的计数一律 `memory_order_relaxed` 读（与 `AudioLog` 同族纪律：显示用途、不参与同步）。**状态行读取的计数 UI 只读**（不写事件环 / `underruns`）；`last_cc` 是 S2 既有的"UI 与音频两源"显示镜像，状态行不读它。
+- **状态读取路径零文件 I/O、零阻塞、零锁**（静态扫描 `artifacts/k6s3/status-noio.txt`：`RefreshStatus` 28 行 / `PluginGuiStatus` 22 行，`fopen|fwrite|fprintf|ReadFile|WriteFile|Sleep|WaitFor|CreateThread|mutex|LogLine|GuiLog|FlushAudioLog` 命中 **0**）。
+
+### 5. 验收
+
+| # | 验收项 | 结论 | 证据 |
+|---|---|---|---|
+| S3-a | **K 锚全量重跑全绿**（照 S2c `reg.ps1` 清单） | ✅ abi **25/25** 且 **raw 与 S1 29 行零行差**；cross-lang `underrun=0/overrun=0`；selftest classic/new **0 欠载**；k3b **8/8**；k3 drive `b2159cc8…`/`7f375629…`；k4a 两源；convert 两臂；aeq/areset；classic **data `ecd3baee…301b` MATCH**（whole `2c0269e5…ab15`）；`clap_check` 通过；capture 12 例 | `artifacts/k6s3/k6s3-reg-*.txt`、`k6s3-classic.wav` |
+| S3-b | **对拍四通道 memcmp 4/4**（防碰坏控制链） | ✅ 本块事件环新增 **8**（UI 4 + MIDI 4）；四通道 `memcmp` 逐字节相同 | `artifacts/k6s3/smoke.txt` |
+| S3-c | **GDI/USER delta=0**（新 STATIC 句柄对账） | ✅ **GDI before=1 after=1（delta=0）**、**USER 3→3（delta=0）**（50 开/关循环含状态行）；destroy 后无窗口/滑条残留 | 同上 |
+| S3-d | **状态显示正确性（离线仪器）** | ✅ **off → idle → live → idle → 拔引擎 idle** 全链路逐字段断言；`lyrics: 3`、`CC 1/11/2/4`（bind 模式 `CC 71/72/73/74`）、`xruns` 与 header `underrun_count` 相等；拔引擎后 xruns **0→2**（逐字证据见下） | `smoke.txt` + **两态截图** `win-status-live.png` / `win-status-idle.png` |
+| S3-e | **刷新路径不碰音频线程** | ✅ 状态读取零文件 I/O / 零阻塞 / 零锁；provider 只做原子读；音频线程源码本批零改动（`process()` 未动） | 静态扫描 `status-noio.txt` + 代码走查 |
+| S3-f | **`plugin/src` 外零 diff / CMakeLists 零 diff** | ✅ `git diff --name-only` = 3 个源文件；`plugin/CMakeLists.txt` 空 diff | `git status` / `git diff --stat` |
+
+**状态行实测序列**（`artifacts/k6s3/smoke.txt`，默认模式）：
+
+```text
+off   : engine: off  | lyrics: 3 | CC 1/11/2/4 | xruns: 0   （GUI 先于 activate）
+idle  : engine: idle | lyrics: 3 | CC 1/11/2/4 | xruns: 0   （activate 后未演奏）
+live  : engine: live | lyrics: 3 | CC 1/11/2/4 | xruns: 0   （真引擎 + 按住音符 + 供块）
+knobs : engine: live | lyrics: 3 | CC 1/11/2/4 | xruns: 0   （拨四钮后逐字段仍正确）
+idle  : engine: idle | lyrics: 3 | CC 1/11/2/4 | xruns: 0   （停止供块 2.4 s）
+拔引擎 : engine: idle | lyrics: 3 | CC 1/11/2/4 | xruns: 2   （xruns == header underrun_count）
+```
+
+> 仪器为构造"引擎在线"用**真引擎**（`OULIVE_ENGINE_EXE`）+ 真 `process` 供块（不是伪造 header）；"拔引擎"= `TerminateProcess` 后把本进程 `OULIVE_ENGINE_EXE` 指到不存在路径（阻止看门狗 ~1 s 自愈）⇒ 稳定观察到 `idle` + 欠载增长。不改引擎/协议/共享内存布局。
+
+### 构建指纹（**机本标识**）
+
+| 文件 | 大小 | sha256 | 备注 |
+|---|---|---|---|
+| `plugin/build/Release/ou_live_clap.clap` | **167 936 B** | `EC919DB8D6DEFCFA6DB64839E7A6391BE25D2ECCC14CF1CEFBE702BA5CC269C4` | S3 新构建（S2c：166 912 B / `BD4FC19D…`） |
+| `plugin/build/Release/ou_live_clap_check.exe` | 38 400 B | `FDD15A07…` | 随源码重建（与 S1/S2c 同源） |
+| `artifacts/fl-deploy/ou_live_clap.clap` | 167 936 B | 同上 | 部署 stage 已刷（机本，不入 git） |
+| `OuLive.Engine*.{exe,dll}` 等 .NET 件 | 不变 | — | **本轮未重编引擎**（音路零改动） |
+
+> **MSVC PE 非重建可复现（D113 场）**：上表 sha 为**本机标识**；回归判定以 **K 锚 sha / 互相对照**为准。
+
+### B5 ✓（只加）：偏差表 v37 → **v38**（D133–D134）
+
+**D133** **S3 状态区落定（零协议新增）**：状态行 = `engine: <live|idle|off> | lyrics: N | CC d/d/d/d | xruns: N`，位于页脚正上方一行（360×240 不变，沿用 S2b 三列/省略号/暗色规范）。**全部字段 = 插件自持值**：`shm.IsOpen()` + header 心跳 + `process_audio_blocks`/`active_notes`/`notes_on_total`/`underruns`/`lyrics_count`/`knob_cc[]`。**不做** `stats` 轮询、**不新增**控制面连接、**不接**参数快照块；`engine` 三态判据固化（心跳 2 s / 有声块 1.5 s / 演奏窗口 2 s）。`off` 仅 = shm 未打开；引擎被杀/空闲 ⇒ `idle`（看门狗自愈属既有行为）。
+
+**D134** **状态刷新数据流（原子读 / 自持单源）**：音频线程只写既有 relaxed 原子计数；GUI `WM_TIMER`（120 ms）经 `PluginGuiStatus` **只读**这些值（+ shm header 心跳的 `OU_LIVE_LOAD` 原子读）⇒ 纯算术 + `SetDlgItemTextA`。状态路径**零文件 I/O / 零锁 / 零阻塞等待 / 零分配**；不新增定时器；音频线程源码本批零改动。与音频线程共享的计数按 `AudioLog` 同族纪律（relaxed，仅显示，不建立音路次序）。
+
+> D124–D132 等历史条目一字不动（承接 v18…v37）。
+
+**命令 / 产物**：实现 `plugin/src/gui/plugin_gui.{h,cpp}` + `plugin/src/plugin.cpp`；离线仪器
+`artifacts/k6s3/gui_smoke.cpp` + `build-smoke.ps1` + `run-smoke.ps1` + `shot.ps1`；raw `artifacts/k6s3/smoke.txt` / `smoke-default.log` / `smoke-bind.log` /
+`status-noio.txt`；两态截图 `win-status-live.png` / `win-status-idle.png`；K 锚 `artifacts/k6s3/reg.ps1` + raw
+`artifacts/k6s3/k6s3-reg-*.txt` + `k6s3-classic.wav`（data 锚 `k6s3-classic.wav` 44 字节头后 SHA-256 = `ecd3baee…301b`）；文档 `docs/07` §11.7 + 本 V127（含 **偏差表 v38**）。

@@ -178,3 +178,23 @@
 - **NEXT**：owner FL Link 实测 → S3 状态显示 → S4 歌词点选 → S1c-VST3。remote-controls 仍暂缓（仅 Bitwig 有确证收益）。
 
 | F-8 | 终审⑤：V126 whole-file sha 后缀误写（…301b→…ab15）已更正（k6s2c report）；docs/04 三处 2c0269e5 为省略式（无后缀）核对无误；缺省路径等价结论=代码等价+S2c smoke default 段（未做 S2b raw 逐行 diff，口径已留）| 关（口径留档）|
+
+---
+
+## 24. S3 批落定（2026-10-18）：状态显示（**零协议新增**）—— §15-Q4 裁定落地
+
+**基线 HEAD `ca65163`**（S2c-0 关单；状态板 `988bc56` 只改任务书）；实现在 `plugin/src/gui/plugin_gui.{h,cpp}` + `plugin/src/plugin.cpp`（**`plugin/src` 之外源码零 diff**；`plugin/CMakeLists.txt` 零 diff）。**F-2 申报**：`plugin_gui.cpp` 基线 **811 行** → 本批 **891 行**（S2c 关单时已 >800）；S3 不拆新文件（F-2 新源文件白名单属 **S4 开批**且需预先申报）⇒ CMakeLists 保持零 diff。
+
+| 事项 | 结论 | 证据 |
+|---|---|---|
+| **状态区**（页脚上方一行） | ✅ `engine: live\|idle\|off \| lyrics: N \| CC 1/11/2/4 \| xruns: N`；360×240 不变，沿用 S2b 三列/8pt/省略号/暗色（不破 Q3） | `docs/04` **V127**；`artifacts/k6s3/win-status-{live,idle}.png` |
+| **数据来源 = 插件自持（Q4）** | ✅ `shm.IsOpen()` + header 心跳 + `process_audio_blocks`/`active_notes`/`notes_on_total`/`underruns`/`lyrics_count`/`knob_cc[]`；**不做** `stats` 轮询、**不新增**连接、**不接**快照块 | `docs/07` §11.7 字段表 |
+| **三态判据** | ✅ `off`=shm 未打开；`live`=心跳 2 s + 有声块 1.5 s + 演奏 2 s；`idle`=其余（含引擎被杀/空闲） | 同上（三态速查表） |
+| **刷新纪律** | ✅ 复用既有 **120 ms** `WM_TIMER`；provider 只做 relaxed 原子读；状态路径**零文件 I/O / 零锁 / 零阻塞**；音频线程源码**零改动** | `artifacts/k6s3/status-noio.txt` |
+| **验收** | ✅ K 锚全绿（abi **与 S1 raw 29 行零行差**、classic **data `ecd3baee…301b` MATCH**、k3b 8/8、k4a 两源、clap_check）；对拍四通道 **memcmp 4/4**；GDI/USER **delta=0**；三态 + 字段离线断言全过（`xruns` == header `underrun_count`，拔引擎 0→2） | `artifacts/k6s3/smoke.txt` / `k6s3-reg-*.txt` |
+| **构建指纹** | `ou_live_clap.clap` **167 936 B / `EC919DB8…`**（S2c：166 912 B / `BD4FC19D…`） | `docs/04` V127 |
+| **偏差 v37 → v38** | **D133** S3 状态区落定（零协议新增；三态判据固化）/ **D134** 状态刷新数据流（relaxed 原子读 / 自持单源 / 零 I/O） | `docs/04` V127 B5 |
+
+- **owner 实测**：状态行专项一屏见 `docs/07` **§11.7.1**（停手 ~30 s → `idle`；演奏 → `live`；拔引擎 → `idle` 不崩；`xruns` 随卡顿增长）。
+- **仍待 owner 真机**（承 §23）：FL `Last tweaked` → `Link to controller` 成功一屏（`docs/07` §11.6.4）；S3 状态行截图复判。
+- **NEXT**：S4 歌词点选（表显示 + 点击发 CC 下标；复用 B2 通道）→ S1c-VST3。remote-controls 仍暂缓。

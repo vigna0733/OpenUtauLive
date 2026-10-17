@@ -595,6 +595,8 @@ struct Plugin {
   Plugin() {
     // **S2c-b2**：旋钮 CC 默认 = `kCcMap`（1/11/2/4）；`[bind] knobs=` 可在创建时换绑。
     for (int i = 0; i < oulive::kGuiKnobCount; ++i) knob_cc[i].store(kCcMap[i].cc);
+    // **S3**：歌词表条目数镜像（此时 `lyrics` 已由 `LyricsFromEnv()` 初始化完毕）。
+    lyrics_count.store(static_cast<uint32_t>(lyrics.size()), std::memory_order_relaxed);
     // **S2c-d**：CC 日志限流状态（音频线程私有；-1 = 该 CC 尚未记录过）。
     for (int i = 0; i < 128; ++i) {
       cc_log_value[i] = -1;
@@ -676,6 +678,9 @@ struct Plugin {
   // **S2c-b2**：`[bind]` 段随歌词表一起解析（`bind_kv` 必须先于 `lyrics` 声明）。
   std::vector<std::pair<std::string, std::string>> bind_kv;   // 新格式表 [bind]（插件侧接线用）
   std::vector<std::string> lyrics = LyricsFromEnv(&bind_kv);
+  /// **S3**：歌词表条目数的**原子镜像**（GUI 只读；构造时与 `StateLoad` 换表后更新）。
+  /// 语义 == `setLyrics` 推送侧的 `lyrics.size()`（引擎收到的就是这张表）——单一真值。
+  std::atomic<uint32_t> lyrics_count{0};
   // 环境变量一旦显式设置，就**压过**工程里保存的旧歌词：否则用户在 FL 工程里存过 `a`，
   // 后面无论怎么设环境变量都会被状态回读覆盖（实测踩到）。
   bool lyrics_pinned = LyricsEnvConfigured();
@@ -2293,6 +2298,8 @@ bool StateLoad(const clap_plugin_t* plugin, const clap_istream_t* stream) {
       self->key_switch_high = ks_high;
     }
     if (!voicebank.empty()) self->voicebank = voicebank;
+    // **S3**：歌词表可能被工程状态换掉 ⇒ 同步 GUI 状态区的条目数（原子镜像；在锁内取 size）。
+    self->lyrics_count.store(static_cast<uint32_t>(self->lyrics.size()), std::memory_order_relaxed);
   }
   if (self->knobs_pinned && !cc_map.empty()) {
     std::fprintf(stderr,
@@ -2335,6 +2342,33 @@ oulive::PluginGui* PluginGuiState(const clap_plugin_t* plugin) {
   return self ? &self->gui : nullptr;
 }
 
+// **K6 S3**：状态区的插件侧数据源 —— **只读自持值**（零 I/O / 零锁 / 零阻塞 / 零分配）。
+// 调用点 = GUI `WM_TIMER`（宿主 main-thread）。与音频线程共享的计数一律 relaxed 原子读
+// （纯显示，不建立任何音路次序关系；与 `AudioLog` 同族内存序纪律）。
+// **Q4 裁定**：不做引擎 `stats` 轮询、不新增控制面连接、不接参数快照块。
+void PluginGuiStatus(void* ctx, oulive::GuiStatus* out) {
+  if (!out) return;
+  *out = oulive::GuiStatus{};
+  auto* self = static_cast<Plugin*>(ctx);
+  if (!self) return;
+  const bool open = self->shm.IsOpen();
+  out->shm_open = open;
+  if (open) {
+    // 心跳读走 engine_link.h:54（OU_LIVE_LOAD 原子读；与看门狗同一判据，零协议新增）。
+    const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                               std::chrono::steady_clock::now().time_since_epoch()).count();
+    out->engine_alive = self->shm.IsEngineAlive(now_ms, kHeartbeatTimeoutMs);
+  }
+  out->lyrics = self->lyrics_count.load(std::memory_order_relaxed);
+  for (int i = 0; i < oulive::kGuiKnobCount; ++i) {
+    out->knob_cc[i] = self->knob_cc[i].load(std::memory_order_relaxed);
+  }
+  out->xruns = self->underruns.load(std::memory_order_relaxed);
+  out->audio_blocks = self->process_audio_blocks.load(std::memory_order_relaxed);
+  out->active_notes = self->active_notes.load(std::memory_order_relaxed);
+  out->notes_on = self->notes_on_total.load(std::memory_order_relaxed);
+}
+
 const clap_plugin_t* FactoryCreate(const clap_plugin_factory_t*, const clap_host_t* host, const char* plugin_id) {
   if (std::strcmp(plugin_id, kDescriptor.id) != 0) return nullptr;
   auto* self = new Plugin();
@@ -2346,6 +2380,8 @@ const clap_plugin_t* FactoryCreate(const clap_plugin_factory_t*, const clap_host
   // **K6 S2c-0**：UI 参数事件的插件侧接收器（落 `params[]` + 出站环）。
   self->gui.param_sink_ctx = self;
   self->gui.param_sink = &PluginGuiParamSink;
+  // **K6 S3**：状态区的插件侧数据源（只读自持原子；GUI `WM_TIMER` 调用）。
+  oulive::GuiSetStatusProvider(&self->gui, self, &PluginGuiStatus);
   // **K6 S2c-b2**：`[bind]` 接线 —— 四旋钮 CC（默认 `kCcMap`，可被 `[bind] knobs=` 换绑）
   // + 歌词选择 CC 的有效号/映射位图。**参数表 / 参数 ID 0..4 零变化**（Q16）。
   ApplyBindConfig(self);

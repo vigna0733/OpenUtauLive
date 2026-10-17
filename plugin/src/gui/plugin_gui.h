@@ -1,15 +1,19 @@
-// K6 S1（可见窗）+ S2（四旋钮控制面）—— `clap.gui` / win32，**原生 Win32**。
+// K6 S1（可见窗）+ S2（四旋钮控制面）+ S3（状态显示）—— `clap.gui` / win32，**原生 Win32**。
 //
 // 边界（任务书 §15 裁定 + §16 U1 定案 + 设计轮报告 §5/§7）：
 //   · **Q1 采 A**：原生 Win32，**零第三方依赖**（不使用 ImGui / GDI+ / 任何库）。
 //     S2 的控件 = 系统 `TRACKBAR`（Common Controls，`InitCommonControlsEx`）+ 系统 `STATIC`；
+//     S3 的状态行 = 系统 `STATIC`（**只读**，见下方 `GuiStatus`）；
+//   · **S3 / Q4**：状态显示 MVP = **插件自持值**（shm 打开 + 心跳 + 进程计数）——**不做**引擎
+//     `stats` 轮询、**不新增**控制面连接/协议/快照块；provider 只做锁自由原子读（零 I/O/零阻塞）；
 //   · **Q5「UI 只读」仅指文件**（派发文本）：本文件**不写歌词文件、不热载**。S2 的旋钮是
 //     **控制表面**——控制去向 = **等效 CC 事件**（不是文件写）；
 //   · **零新增音路（P 列表条款）**：旋钮 →（UI→音频线程无锁小环 = P0）→ 音频线程在
 //     `process()` 顶部排空 → 复用既有 `PushCc` → 引擎侧既有 CC 路径。**参数表 / 参数 ID
 //     0..4 零变化**（Q16）；**不碰** shm 新通道 / rack / 协议 / 引擎；
 //   · **线程纪律**：所有 CLAP 回调是 `[main-thread]`（宿主窗口泵线程）。UI 线程只写 P0 小环
-//     与 `last_cc` 镜像，**从不**直接写事件环、**从不**触碰音频线程 / shm / rack；
+//     与 `last_cc` 镜像，**从不**直接写事件环、**从不**触碰音频线程 / rack；**S3 例外（只读）**：
+//     状态 provider 读 shm header 心跳（`OU_LIVE_LOAD` 原子读）与插件自持原子，不写 shm、不阻塞；
 //   · **entry 分支纪律（K3-P6）**：`plugin.cpp` 只**新增**声明与分支，
 //     legacy / 无 GUI 的行为路径**原语句不动**（S1 之前 = headless 二进制语义）。
 #pragma once
@@ -91,6 +95,35 @@ constexpr uint32_t kGuiParamOutCapacity = 256;  // 必须是 2 的幂
 // `ctx` = `Plugin*`（plugin.cpp 提供实现；本头文件无需看见 `struct Plugin`）。
 using GuiParamSinkFn = void (*)(void* ctx, uint32_t param, double value, int32_t kind);
 
+// ---------------------------------------------------------------------------
+// **S3：状态区（只读显示）** —— Q4 裁定：**全部字段 = 插件自持值**。
+//
+// 零协议新增：**不**做引擎 `stats` 轮询、**不**新增控制面连接、**不**接快照块。
+// 数据来源（逐字段）：
+//   · `engine`      = `shm.IsOpen()` + shm header 心跳（`engine_link.h:54` 的
+//                     `IsEngineAlive`，锁自由原子读）+ 最近 process 有声块推进；
+//   · `lyrics`      = 插件歌词表条目数（== `setLyrics` 推送侧的 `self->lyrics.size()`）；
+//   · `knob_cc[]`   = S2c-b2 单一数据源 `Plugin::knob_cc[]`（`[bind] knobs=` 换绑后即实际值）；
+//   · `xruns`       = 进程级欠载计数（`Plugin::underruns`，与诊断行同源）。
+//
+// 线程纪律（S3 硬约束）：provider 在**宿主 main-thread**（`WM_TIMER`）被调用，**只做
+// 原子 / 锁自由读**——零文件 I/O、零阻塞等待、零锁、零分配、零日志落盘。
+// 与音频线程共享的计数（audio_blocks / active_notes / notes_on）一律 `memory_order_relaxed`
+// 读（与 `AudioLog` 同族：只用于显示，不建立任何音路次序关系）。
+// ---------------------------------------------------------------------------
+struct GuiStatus {
+  bool shm_open = false;      // `SharedMemory::IsOpen()`（无共享内存 ⇒ off）
+  bool engine_alive = false;  // shm header 心跳新鲜（`IsEngineAlive(now, 2000)`）
+  uint32_t lyrics = 0;        // 歌词表条目数（原子镜像；主线程/状态装载线程写）
+  int32_t knob_cc[kGuiKnobCount] = {-1, -1, -1, -1};  // 四旋钮实际 CC 号
+  uint64_t xruns = 0;         // 进程级欠载累计（`Plugin::underruns`）
+  uint64_t audio_blocks = 0;  // 进程级"有声块"累计（`process_audio_blocks`）
+  int32_t active_notes = 0;   // 当前按住的音符数
+  uint64_t notes_on = 0;      // 起音累计（"最近在演奏"的判定）
+};
+// `ctx` = `Plugin*`；插件侧实现只读原子（无 I/O / 无锁 / 无阻塞）。
+using GuiStatusFn = void (*)(void* ctx, GuiStatus* out);
+
 struct PluginGui {
   PluginGui() {
     // `last_cc` 用 -1 作"从未收到过"哨兵（float 的 0.0 位模式也是 0，不能当哨兵）。
@@ -157,6 +190,15 @@ struct PluginGui {
   std::atomic<bool> host_flush_pending{false};  // 音频线程置位；主线程（WM_TIMER）消费
   std::atomic<uint64_t> flush_requests{0};      // 实际调用 request_flush 次数（诊断）
   std::atomic<uint64_t> flush_unavailable{0};   // 宿主未给 params/request_flush（失效安全）
+
+  // ---- S3：状态区（只读；数据来源 = 插件自持原子值，见上方 GuiStatus 注释）----
+  GuiStatusFn status_fn = nullptr;   // 插件侧 provider（只读原子；零 I/O）
+  void* status_ctx = nullptr;        // = `Plugin*`
+  bool status_created = false;       // 状态行 STATIC 已建
+  uint64_t status_prev_blocks = 0;   // UI 线程私有：上次看到的有声块累计
+  uint64_t status_prev_notes_on = 0; // UI 线程私有：上次看到的起音累计
+  int64_t status_last_audio_ms = 0;  // UI 线程私有：最近一次有声块推进的时刻（UI 时钟）
+  int64_t status_last_note_ms = 0;   // UI 线程私有：最近一次起音/按住的时刻（UI 时钟）
 
   // ---- S2b / F-5：音频线程日志环（音频写、主线程读；零文件 I/O）----
   AudioLogRec audio_log[kAudioLogCapacity] = {};
@@ -309,6 +351,12 @@ void GuiInstall(GuiStateFn state_fn, GuiLogFn log_fn);
 // **K6 S2**：plugin.cpp 在实例化时把四旋钮定义（等效 CC 号来自 `kCcMap`、初值来自
 // `kParams`）交给 GUI 模块（`create()` 建控件时用）。
 void GuiSetKnobs(PluginGui* gui, const GuiKnob* knobs, int count);
+
+// **K6 S3**：登记状态区数据源（插件侧只读 provider：全原子读，零 I/O / 零锁 / 零阻塞）。
+void GuiSetStatusProvider(PluginGui* gui, void* ctx, GuiStatusFn fn);
+
+// **K6 S3**：登记状态区数据源（插件侧只读 provider：全原子读，零 I/O / 零锁 / 零阻塞）。
+void GuiSetStatusProvider(PluginGui* gui, void* ctx, GuiStatusFn fn);
 
 // CLAP 扩展表（`clap.gui`）。`plugin.cpp::PluginGetExtension` 在 `CLAP_EXT_GUI` 分支返回它。
 const clap_plugin_gui_t* GuiExtensionTable();
