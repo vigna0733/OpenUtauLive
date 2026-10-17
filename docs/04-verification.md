@@ -4307,7 +4307,7 @@ dotnet run --project tools\OuLive.SynthSpike -c Release --no-build -- --voiceban
 
 ### 步骤 3 · GDI / handle 无泄漏（S1-4）
 
-- 仪器内 **52 次 create / 52 次 destroy**（含 **50 次开/关循环**）；插件每次 `create` / `destroy` 各打一次 `GetGuiResources` 计数（`plugin_gui.cpp:70`）。
+- 仪器内 **52 次 create / 52 次 destroy**（含 **50 次开/关循环**）；插件每次 `create` / `destroy` 各打一次 `GetGuiResources` 计数（`plugin_gui.cpp:105`）。
 - 循环 raw（`smoke.txt`）：**GDI 句柄 before=9 after=9（delta=0）**；USER before=15 after=14（delta=−1）。
 - 插件自打：52 条 `gui: create OK … GDI 0` / 52 条 `gui: destroy OK (GDI delta=0)`；**非零 GDI delta 行 = 0**。
 - 机制：窗口类**每实例唯一、destroy 注销**（不累积类）；控件全用系统 `STATIC`（**不 NewBrush / NewFont / CreateCompatibleDC**）⇒ GDI 净增 0。
@@ -4547,7 +4547,7 @@ dotnet run --project tools\OuLive.SynthSpike -c Release --no-build -- --voiceban
 - 循环 raw（`smoke.txt`）：**GDI before=10 after=10（delta=0）**；USER before=15 after=14（delta=−1）。
 - **CreateFont/DeleteObject 对账**：每次 destroy **`DeleteObject 成功 3 / 失败 0`**（1 刷 + 2 字体全释放）；`外观资源 create ... font9/font8 stock=0`（Segoe UI 创建成功，未回退）。
 - **一处机制改正（本轮实测）**：**不再把 `brush_bg` 挂到 `WNDCLASS.hbrBackground`** —— 实测类背景刷一旦挂上，`DeleteObject(brush)` 恒返回 0（即使已 `UnregisterClass`）⇒ 句柄无法确认释放。改由 `WM_ERASEBKGND`/`WM_CTLCOLORSTATIC` **自填刷**（正是 §18 规范块 (4) 的要求），`DeleteObject` 即成功。
-- `before=10 vs S2 的 9` 说明：`GetGuiResources(GR_GDIOBJECTS)` 对"建后即删"的刷/字体存在**约 1 的欠报**（独立微探针证据：单循环 CreateSolidBrush+CreateFont×2 后 3 次 `DeleteObject` 全成功，计数恒为 1 不增长，`Sleep(500)` 亦不回 0）⇒ **非泄漏**；判据 = **50 循环 delta=0** + **逐次 `DeleteObject` 全成功**。
+- `before=10 vs S2 的 9` 说明：`GetGuiResources(GR_GDIOBJECTS)` 对"建后即删"的刷/字体存在**约 1 的欠报**（独立微探针证据：单循环 CreateSolidBrush+CreateFont×2 后 3 次 `DeleteObject` 全成功，计数恒为 1 不增长，`Sleep(500)` 亦不回 0）⇒ **非泄漏**；判据 = **50 循环 delta=0** + **逐次 `DeleteObject` 全成功**。〔B4b 式追加更正-终审④：欠报断言删除——探针仅删后读计数不能证欠报；改为删后计数稳定 0→1→1 非泄漏；create+4/destroy-4 如实补记（第4对象=GUI类注册原子）；raw=artifacts/k6s2b/gdi_probe4-rerun.txt（D122 合规）〕
 
 ### 步骤 6 · K 锚零 diff 全量重跑（照 S2 清单逐一项不缺）
 
