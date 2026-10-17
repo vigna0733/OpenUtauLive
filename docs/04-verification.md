@@ -4831,3 +4831,143 @@ idle  : engine: idle | lyrics: 3 | CC 1/11/2/4 | xruns: 0   （停止供块 2.4 
 `artifacts/k6s3/gui_smoke.cpp` + `build-smoke.ps1` + `run-smoke.ps1` + `shot.ps1`；raw `artifacts/k6s3/smoke.txt` / `smoke-default.log` / `smoke-bind.log` /
 `status-noio.txt`；两态截图 `win-status-live.png` / `win-status-idle.png`；K 锚 `artifacts/k6s3/reg.ps1` + raw
 `artifacts/k6s3/k6s3-reg-*.txt` + `k6s3-classic.wav`（data 锚 `k6s3-classic.wav` 44 字节头后 SHA-256 = `ecd3baee…301b`）；文档 `docs/07` §11.7 + 本 V127（含 **偏差表 v38**）。
+
+---
+
+## V128 ｜ K6 S4：**歌词表显示 / 点选**（右栏 `LISTBOX`；单击 ⇒ B2 下标选择 CC）—— **S4 批（K6 主链收官）**
+
+**依据**：`tasks/K6-插件UI.md` **§15-Q2**（歌词点选排 S4 批）+ §3 控件表（"数据源=lyric 表 / 控制去向=发 CC 下标事件（同 B2 通道）"）+ `artifacts/k6-design-proposal.md` §5-P4a/P5 + K5 任务书 §12 **R2**（CC20 缺省）/ **R9**（select-mode 缺省 hold）+ `docs/07` §8.10.2（B2 CC→下标选择器）。基线 HEAD **`b0a7ae5`**（S3 关单 `4383f42` + 状态板）。
+**落点**：`plugin/src/gui/plugin_gui.cpp` / `plugin_gui.h` + **新源文件** `plugin/src/gui/plugin_gui_lyrics.cpp` + `plugin/src/plugin.cpp` + `plugin/CMakeLists.txt` **+1 行源文件项**（F-2 预先申报，见 §7）。
+**`plugin/src` 之外源码零 diff**（`engine/` `shared/` `tools/` `scripts/` `kernels/`、`docs/10/11/12` 全空；`docs/` 只改本文件与 `docs/07`）。
+
+### 1. 外观与布局（**360×240 不变**；Q3 定案保持）
+
+```text
+OpenUtauLive
+v0.1.0 - build <日期> <时间>                    ┌──────────────┐
+tension (1)       [=====]   0.079 (10)         │ a            │  ← 系统 LISTBOX（自绘暗色）
+breathiness (11)  [=====]   0.157 (20)         │ i            │     右栏 120 px
+voicing (2)       [=====]   0.236 (30)         │ u            │     条目少时贴合内容高度
+gender (4)        [=====]   0.315 (40)         └──────────────┘     条目多时限高滚动
+engine: live | lyrics: 3 | CC 1/11/2/4 | xruns: 0   ← S3 状态行（整行，未被挤坏）
+mode: embedded                                      ← 页脚（不变）
+```
+
+- **右栏**列表（`kGuiLyricsWidth = 120`）；四旋钮块收窄到左侧三列（标签 92 / 滑条 / 数值 56），
+  状态行与页脚仍是整行 ⇒ **S3 四个字段不回归**。360×240 内不扩面板、不加高。
+- 控件 = **系统 `LISTBOX`**（user32；**零新增 GDI 对象**），`LBS_OWNERDRAWFIXED | LBS_HASSTRINGS`：
+  行背景/文字由父窗 `WM_DRAWITEM` 自绘（暗底 `RGB(28,30,34)`、选中系统高亮、`DT_END_ELLIPSIS`），
+  空区由列表子类的 `WM_ERASEBKGND` 填同一背景刷 ⇒ 系统默认白底不破坏 S2b 暗色定案。
+  行高 18 px、8pt `Segoe UI`（与 S3 小字同款）；`WS_VSCROLL` 限高滚动（`LBS_NOINTEGRALHEIGHT`）。
+- 条目文本按 **UTF-8 → UTF-16** 进控件（`LB_ADDSTRING` W 版）：歌词可能是日文假名，不能按 ANSI 代码页解释。
+
+### 2. 数据源（**零协议新增**；Q4/Q5 精神）
+
+| 显示 | 来源（代码） | 性质 |
+|---|---|---|
+| 表条目（逐行文本） | `Plugin::lyrics`（`setLyrics` 推送的同一张表） | 插件自持；**不**向引擎查 `stats`、**不**新增连接、**不**接快照块 |
+| 行数 | `Plugin::lyrics_count`（S3 已有原子镜像） | 同上 |
+| 重建时机 | `Plugin::lyrics_version`（原子；`StateLoad` 换表后 +1） | 稳态每 120 ms 只读一个原子；**版本变化才逐条拷贝** |
+| 当前选中项 | `PluginGui::lyric_selected`（最近点选，UI 自持） | **不是**"引擎当前唱到第几项"（P4b 属 v2，Q10 裁定不做） |
+
+- provider = `PluginGuiLyricsCount/Version/Text`（`plugin.cpp`）。`Text` 仅在重建时被调用，
+  持 `state_mutex` **一次条目拷贝**；该锁只服务主线程/状态装载线程/看门狗，**音频线程从不触碰**
+  ⇒ 不可能阻塞音路（不是每帧发生）。
+- 列表不写歌词文件、不热载（Q5/R8）；表仍以 `lyrics.txt` / env 为真值来源。
+
+### 3. 点选语义（**D135**）
+
+- **单击选择**（`LBN_SELCHANGE`）：列表子类在 `WM_LBUTTONDOWN` 命中条目后处理；
+  **同一项重按也会重发**（先 `LB_SETCURSEL(-1)` 制造选中变化 ⇒ 恰好一次通知），
+  便于 hold 语义下"再选它一次"。键盘上下键改变选中走同一 `WM_COMMAND` 路径。
+  双击 = 两次按下 ⇒ 两次同值发送（幂等）。
+- 滚动条/空白区点击**不发送**（`LB_ITEMFROMPOINT` 命中测试）。
+- **换算公式**（与引擎 K5 B2 的 round 语义互逆；`N` = 表行数，`k` = 0 基下标）：
+
+| `[bind] cc-mode` | 引擎侧（K5 B2，`EngineHost.cs:1490-1512`） | 插件点选发送 | 说明 |
+|---|---|---|---|
+| `linear`（缺省） | `idx = round(clamp(v,0,1) × (N−1))` | **`v = (k + 0.5) / N`** | `v×(N−1) = k+0.5−(k+0.5)/N ∈ (k, k+0.5)` ⇒ 必 round 回 `k`；`N=1` 时 `v=0.5`、引擎 `round(0)=0`，不除零 |
+| `direct` | `raw = round(clamp(v,0,1) × 127)`；`idx = clamp(raw − base, 0, N−1)` | **`v = (k + base) / 127`** | `base` = `[bind] cc-base`；`k+base > 127` 时夹到 127 并落日志（该条可能不可选，建议改 base） |
+
+- **CC 号/模式来源 = 插件侧 `[bind]` 实际值**（与引擎同规则：`OULIVE_CC_LYRIC` 显式 > `[bind] cc` > **20**；
+  `cc-mode` 缺省 `linear`）。S4 顺带把插件侧 `cc-mode` 的**去空白 + 小写**归一化对齐引擎
+  （`ApplyBindRegistry` 的 `Trim().ToLowerInvariant()`）——否则 `DIRECT` 会让两侧模式分叉（S2c 起潜在）。
+- 事件值 = **float 0..1**（不是 7-bit 量化）：事件环里 `a=CC 号`、`value=v`；
+  §6 的 `raw` 只是 `round(v×127)` 的日志/显示值。
+
+### 4. 与顺位共处（K5 B2；插件不持顺位指针）
+
+```text
+点击第 k 项（0 基）
+  → 插件只发 CC{[bind] cc}（P0 环 → 音频线程 PushCc）
+  → 引擎 _lyricSelect = k（hold：CC 持值持续选择）
+  → 下一个 note_on 用第 k 项；顺序指针接到 k 之后
+  → 后续音符从 k+1 继续（到表尾回绕）
+```
+
+- 插件侧**不维护**"引擎唱到第几项"，也不在点选时复位/改顺位（任务书判据：点选不清顺位）。
+- 离线仪器已证到**事件环**；引擎侧行为按 K5 B2 既有证据，本批**不复测**（顺带观测见 §6-c）。
+
+### 5. 线程 / 音路（音频线程零改动）
+
+```text
+GUI 主线程（宿主窗口泵）                    音频线程 process()
+  LISTBOX 点击 / 键盘选择
+    → Activate：换算 v + NoteCc 本地镜像
+    → PluginGui::PushCcCommand（P0 小环）──→ DrainCc（既有）→ PushCc（既有）
+                                            （本批 process() 源码零改动）
+```
+
+- 列表刷新/重建只在 GUI 线程；音频线程不读列表、不碰 `state_mutex`、不因 UI 增任何分支。
+- 参数 ID 0..4 / 参数表 / 事件环格式 / shm / 引擎协议**零变化**。
+
+### 6. 验收
+
+| # | 验收项 | 结论 | 证据 |
+|---|---|---|---|
+| S4-a | **K 锚全量重跑全绿**（照 S3 `reg.ps1` 清单） | ✅ abi **25/25** 且 **raw 与 S1 `k6s1-reg-abi.txt` 29 行零行差**；cross-lang 通过；selftest classic/new **0 欠载**；k3b **8/8**；k3 drive `b2159cc8…`/`7f375629…`；k4a 两源报告；convert 两臂；aeq/areset 定位；classic **data `ecd3baee…301b` MATCH**（whole `2c0269e5…ab15`）；`clap_check` **exit=0**（stderr 落 `k6s4-reg-clap-stderr.txt`，无 NativeCommandError 包装）；capture 12 例 | `artifacts/k6s4/k6s4-reg-*.txt`、`k6s4-classic.wav` |
+| S4-b | **点选 → 事件环**（N=3 / N=48 两表；linear + direct） | ✅ 4 个 case 全过：`linear3` k=0/1/2 → CC20 `v=0.166667/0.500000/0.833333`；`linear48` k=0/24/47 → `0.010417/0.510417/0.989583`；`bind3`（[bind] cc=75/direct/base=1）k=0/1/2 → raw 1/2/3；`bind48` k=0/24/47 → raw 1/25/48。每击事件环 **恰好 +1**、`a` = 对应 CC、引擎回算下标 = k | `artifacts/k6s4/smoke.txt` |
+| S4-c | **与顺位共处 / 引擎取词** | ✅ 插件只发 CC（不持顺位）；顺带观测到引擎日志：`歌词选择 CC20 = 21 ⇒ 音素 #1/3「a」（下一个音符用它；顺序指针接到它之后）`、`歌词选择（direct）CC75 = 1 − base 1 ⇒ 音素 #1/48「row01」（…顺序指针接到它之后）` ⇒ 与 K5 B2 判据一致（门=事件环；引擎行为引用 K5 证据） | `smoke-linear3.log` / `smoke-bind48.log` |
+| S4-d | **对拍四通道 memcmp 4/4** | ✅ 拨 knobs：事件环新增 8（UI 4 + MIDI 4），四通道逐字节相同（4/4） | `smoke.txt` |
+| S4-e | **GDI/USER delta=0（含 LISTBOX）** | ✅ GDI `before=1 after=1`、USER `3→3`（50 开/关循环）；destroy 后 `TRACKBAR=0 / LISTBOX=0`；列表自绘只用系统刷/既有字体（不新增 GDI 对象） | `smoke.txt` + 截图 |
+| S4-f | **鼠标真实路径** | ✅ 直接投递 `WM_LBUTTONDOWN/UP`：每次恰好 +1；**同项重按 +1**；滚动条区域点击 **+0** | `smoke.txt` |
+| S4-g | **状态区字段不回归** | ✅ `lyrics: 3/48`、`CC 1/11/2/4`（bind `71/72/73/74`）、`engine off/idle/live`、`xruns` 与 header `underrun_count` 同源（拔引擎 0→2） | 同上 |
+| S4-h | **`plugin/src` 外零 diff** | ✅ 源码 diff = `plugin/CMakeLists.txt`（+1 源文件项）+ `plugin/src/**` 4 个文件（1 新增）；其余源码目录空 | `git status` / `git diff --stat` |
+
+**两表截图**（嵌入态，第 2 项选中）：`artifacts/k6s4/win-lyrics-3.png` / `win-lyrics-48.png`。
+
+### 7. F-2 拆文件申报（**D136**）
+
+| 文件 | 基线 | 本批 | 说明 |
+|---|---|---|---|
+| `plugin/src/gui/plugin_gui.cpp` | 891 行 | **980 行** | +93/−4（布局/自绘/WM_COMMAND/日志入口） |
+| `plugin/src/gui/plugin_gui.h` | 376 行 | **424 行** | +50/−2（S4 数据模型 + 4 个 API） |
+| `plugin/src/gui/plugin_gui_lyrics.cpp` | — | **278 行（新）** | 歌词表职责整体外置（建/布局/重建/点选/子类） |
+| `plugin/CMakeLists.txt` | — | **+1 行源文件项** | F-2 白名单，预先申报生效 |
+
+- 拆分判据 = **职责边界**（S4 新增职责全部落在新文件，`plugin_gui.cpp` 只留 4 个调用点）；
+  按行数判据 `plugin_gui.cpp` 仍 >800（有界增长），后续如再增长可把 S3 状态区再外置（届时另申报）。
+
+### 构建指纹（**机本标识**）
+
+| 文件 | 大小 | sha256 | 备注 |
+|---|---|---|---|
+| `plugin/build/Release/ou_live_clap.clap` | **173 568 B** | `14627D68688FD0F20A1651D68DD7A1B18C89F3DAAA7347EE18C7C1164688EB70` | S4 新构建（S3：167 936 B / `EC919DB8…`） |
+| `plugin/build/Release/ou_live_clap_check.exe` | 38 400 B | `FDD15A07…` | 未重编（源码未动） |
+| `artifacts/fl-deploy/ou_live_clap.clap` | 173 568 B | 同上 | 部署 stage 已刷（机本，不入 git） |
+| `OuLive.Engine*.{exe,dll}` 等 .NET 件 | 不变 | — | **本轮未重编引擎**（音路零改动） |
+
+> **MSVC PE 非重建可复现（D113 场）**：sha 为**本机标识**；回归判定以 **K 锚 sha / 互相对照**为准。
+
+### B5 ✓（只加）：偏差表 v38 → **v39**（D135–D136）
+
+**D135** **S4 歌词点选落定**：右栏系统 `LISTBOX` 显示插件自持歌词表（零协议新增；版本变化才重建）；**单击**（含同项重按）= 发 `[bind]` 歌词选择 CC 的下标值——`linear` 用 `v=(k+0.5)/N`、`direct` 用 `v=(k+base)/127`（与引擎 K5 B2 `round` 语义互逆）；事件值 float 0..1，`[bind]`/env 优先级与引擎同源（env > `[bind]` > 20）；插件不持顺位指针、点选不清顺位（引擎"下一个音符用选中项、指针接到其后"）。滚动条/空白区不发送。
+
+**D136** **F-2 拆文件执行**：新增 `plugin/src/gui/plugin_gui_lyrics.cpp`（278 行，歌词表职责整体外置），`plugin/CMakeLists.txt` **+1 行源文件项**（预先申报的白名单）；拆分判据 = **职责边界**（行数仍 >800，增长有界）；`plugin_gui.cpp` 891→980、`plugin_gui.h` 376→424。
+
+> D124–D134 等历史条目一字不动（承接 v18…v38）。
+
+**命令 / 产物**：实现 `plugin/src/gui/plugin_gui.{h,cpp}` + `plugin_gui_lyrics.cpp` + `plugin/src/plugin.cpp`；离线仪器
+`artifacts/k6s4/gui_smoke.cpp` + `build-smoke.ps1` + `run-smoke.ps1` + `shot.ps1`；raw `artifacts/k6s4/smoke.txt` / `smoke-*.log`；
+两表截图 `win-lyrics-3.png` / `win-lyrics-48.png`；K 锚 `artifacts/k6s4/reg.ps1` + raw `artifacts/k6s4/k6s4-reg-*.txt` +
+`k6s4-classic.wav`（data 锚 = `ecd3baee…301b`）；文档 `docs/07` §11.8 + 本 V128（含 **偏差表 v39**）。

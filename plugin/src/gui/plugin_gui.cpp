@@ -1,4 +1,4 @@
-// K6 S1（可见窗）+ S2（四旋钮控制面）—— `clap.gui` / win32 原生 HWND。
+// K6 S1（可见窗）+ S2（四旋钮控制面）+ S3（状态显示）+ S4（歌词表点选）—— `clap.gui` / win32 原生 HWND。
 // 设计轮报告 §6「S1 spike」/ §5-P0·P1、§7.1「S2 = P0 投递设施 + P1 四旋钮」落点。
 //
 // 本文件做四件事：
@@ -12,10 +12,13 @@
 //   ④ 显示值 = 插件**自持**的最近 CC 值（`PluginGui::last_cc` 镜像；**非引擎查询**）。
 //   ⑤ **S3 状态行**：页脚上方一行，显示 `engine: live|idle|off | lyrics: N | CC d/d/d/d | xruns: N`
 //      —— 数据来自 plugin.cpp 的只读 provider（全部插件自持值；零协议新增，Q4）。
+//   ⑥ **S4 歌词表**（`plugin_gui_lyrics.cpp`，F-2 职责拆分）：右栏系统 `LISTBOX` 列出自持表；
+//      单击 = 发下标选择 CC（K5 B2 通道；linear `(idx+0.5)/N` / direct `(idx+base)/127`）。
 //
 // 线程：全部回调都是 CLAP `[main-thread]`；窗口过程由宿主（FL/Fruity Wrapper）的
 // 窗口泵派发。本文件**从不**直接写事件环、**从不**触碰音频线程 / rack（S1/S2 线程纪律）。
 // **S3**：状态行只读 provider（插件自持原子 + shm header 心跳的原子读）；零 I/O / 零锁 / 零阻塞。
+// **S4**：列表重建只在表版本变化时发生；点选只写 P0 小环 + 本地镜像。
 #include "plugin_gui.h"
 
 #include <chrono>
@@ -165,6 +168,16 @@ void LayoutChildren(PluginGui* gui) {
   const int status_top = footer_top - kStatusH;
   const int rows_bottom = status_top - 6;
 
+  // **S4**：右栏歌词列表（系统 LISTBOX）。四旋钮块收窄到左侧三列（标签/滑条/数值），
+  // 状态行与页脚仍是整行 ⇒ S3 字段不被挤坏；360×240 面板尺寸不变（Q3 定案保持）。
+  int list_w = kGuiLyricsWidth;
+  const int knob_min_w = kLabelW + kValueW + 2 * kColGap + 30;
+  if (w - 2 * M - kColGap - list_w < knob_min_w) list_w = w - 2 * M - kColGap - knob_min_w;
+  if (list_w < 72) list_w = 72;   // 极小面板保底（宿主若缩得比 360 小）
+  const int list_x = w - M - list_w;
+  const int block_w = list_x - kColGap - M;
+  const int list_h = rows_bottom - rows_top;
+
   const int rows = gui->knob_count > 0 ? gui->knob_count : 0;
   if (rows > 0) {
     int row_h = kRowH;
@@ -176,9 +189,9 @@ void LayoutChildren(PluginGui* gui) {
     if (y0 < rows_top) y0 = rows_top;
 
     const int track_x = M + kLabelW + kColGap;
-    int track_w = (w - 2 * M) - kLabelW - kValueW - 2 * kColGap;
+    int track_w = block_w - kLabelW - kValueW - 2 * kColGap;
     if (track_w < 30) track_w = 30;
-    const int value_x = w - M - kValueW;
+    const int value_x = M + block_w - kValueW;
 
     for (int i = 0; i < rows; ++i) {
       const int cy = y0 + i * row_h + row_h / 2;
@@ -190,6 +203,8 @@ void LayoutChildren(PluginGui* gui) {
         MoveWindow(v, value_x, cy - kStaticH / 2, kValueW, kStaticH, TRUE);
     }
   }
+  // **S4**：歌词表占右栏整块高度（超出限高滚动；LBS_NOINTEGRALHEIGHT + WS_VSCROLL）。
+  GuiLyricsLayout(gui, list_x, rows_top, list_w, list_h);
   if (HWND s = GetDlgItem(hwnd, kIdStatus)) MoveWindow(s, M, status_top, w - 2 * M, kStatusH, TRUE);
   if (HWND m = GetDlgItem(hwnd, kIdMode)) MoveWindow(m, M, h - M - kFooterH, w - 2 * M, kFooterH, TRUE);
 }
@@ -355,10 +370,50 @@ LRESULT CALLBACK GuiWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       if (gesture_begin || changed || gesture_end) GuiRequestHostFlush(gui);
       return 0;
     }
+    case WM_MEASUREITEM: {
+      // **S4**：歌词列表 = LBS_OWNERDRAWFIXED（固定行高；8pt 小字）。
+      auto* mis = reinterpret_cast<MEASUREITEMSTRUCT*>(lp);
+      if (mis && mis->CtlID == static_cast<UINT>(kGuiLyricsId)) {
+        mis->itemHeight = static_cast<UINT>(kGuiLyricsRowH);
+        return TRUE;
+      }
+      return DefWindowProcA(hwnd, msg, wp, lp);
+    }
+    case WM_DRAWITEM: {
+      // **S4**：自绘歌词行（暗底 + 选中系统高亮；`DT_END_ELLIPSIS` 防长词溢出）。
+      auto* dis = reinterpret_cast<DRAWITEMSTRUCT*>(lp);
+      if (!gui || !dis || dis->CtlID != static_cast<UINT>(kGuiLyricsId)) {
+        return DefWindowProcA(hwnd, msg, wp, lp);
+      }
+      if (dis->itemID == static_cast<UINT>(-1)) return TRUE;
+      wchar_t text[256]{};
+      SendMessageW(dis->hwndItem, LB_GETTEXT, static_cast<WPARAM>(dis->itemID),
+                   reinterpret_cast<LPARAM>(text));
+      const bool sel = (dis->itemState & ODS_SELECTED) != 0;
+      HBRUSH bg = sel ? GetSysColorBrush(COLOR_HIGHLIGHT)
+                      : static_cast<HBRUSH>(gui->brush_bg);
+      FillRect(dis->hDC, &dis->rcItem, bg);
+      SetBkMode(dis->hDC, TRANSPARENT);
+      SetTextColor(dis->hDC, sel ? GetSysColor(COLOR_HIGHLIGHTTEXT) : kColText);
+      HGDIOBJ old_font = SelectObject(dis->hDC, static_cast<HFONT>(gui->font_small));
+      RECT rc = dis->rcItem;
+      rc.left += 4;
+      rc.right -= 2;
+      DrawTextW(dis->hDC, text, -1, &rc,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+      SelectObject(dis->hDC, old_font);
+      return TRUE;
+    }
+    case WM_COMMAND:
+      // **S4**：歌词列表单击/键盘选择（`LBN_SELCHANGE`）⇒ 发下标选择 CC（P0 小环）。
+      // 其它控件的 WM_COMMAND（本面板无）留给默认处理。
+      if (gui && GuiLyricsOnCommand(gui, LOWORD(wp), HIWORD(wp))) return 0;
+      return DefWindowProcA(hwnd, msg, wp, lp);
     case WM_TIMER:
       if (wp == kTimerRefresh) {
         RefreshAllKnobs(gui);
         RefreshStatus(gui);  // **S3**：状态区（只读自持值；provider 零 I/O）
+        GuiLyricsRefresh(gui);  // **S4**：表版本变化才重建（稳态 = 一次原子读）
         FlushAudioLog(gui);  // **F-5**：主线程周期性排空音频线程日志环（音频线程零文件 I/O）
         // **S2c-0**：CC 入站镜像是由**音频线程**发出的；它只置位 pending（音频线程禁调
         // request_flush），由这里的主线程补一次请求（宿主未给扩展 ⇒ 静默跳过）。
@@ -391,6 +446,15 @@ LRESULT CALLBACK GuiWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         col = kColMuted;
       }
       SetTextColor(hdc, col);
+      return reinterpret_cast<LRESULT>(static_cast<HBRUSH>(gui->brush_bg));
+    }
+    case WM_CTLCOLORLISTBOX: {
+      // **S4**：歌词列表空区/边框沿用 S2b 暗色（条目本身由 WM_DRAWITEM 自绘；
+      // 列表子类另处理 WM_ERASEBKGND ⇒ 系统默认白底不出现）。
+      if (!gui || !gui->brush_bg) break;   // 与 WM_CTLCOLORSTATIC 同形（极早期无刷时交默认）
+      HDC hdc = reinterpret_cast<HDC>(wp);
+      SetBkColor(hdc, kColBg);
+      SetTextColor(hdc, kColText);
       return reinterpret_cast<LRESULT>(static_cast<HBRUSH>(gui->brush_bg));
     }
     case WM_CLOSE:
@@ -481,6 +545,7 @@ void DestroyGui(PluginGui* gui) {
     gui->class_name[0] = '\0';
   }
   DestroyGuiResources(gui);  // **S2b**：DeleteObject 背景刷/字体（stock 不删）⇒ GDI 净增 0
+  GuiLyricsReset(gui);       // **S4**：列表随父窗销毁；清 UI 私有状态（选中/行数/版本哨兵）
   gui->parent = nullptr;
   gui->created = false;
   gui->visible = false;
@@ -627,6 +692,10 @@ bool GuiCreate(const clap_plugin_t* plugin, const char* api, bool is_floating) {
     SetKnobValueText(gui, i, pos);
   }
 
+  // **S4 歌词表**：右栏系统 LISTBOX（数据源 = 插件自持表；单击发下标选择 CC）。
+  // 建控件 + 首帧填表（provider 只在版本变化时逐条取文本）。
+  GuiLyricsCreate(gui, hwnd);
+
   // **S3 状态区**：页脚正上方一行小字（engine / lyrics / CC / xruns）。**只读显示**，
   // 数据由 plugin.cpp 的 provider 提供（插件自持值；零协议新增）。
   HWND h_status = CreateStatic(hwnd, kIdStatus, "", StaticStyle(false));
@@ -643,7 +712,8 @@ bool GuiCreate(const clap_plugin_t* plugin, const char* api, bool is_floating) {
   // 定时刷新自持 CC 显示（宿主手发 MIDI CC 也经 `PushCc` 进镜像 ⇒ 滑条会跟随）。
   // **F-5**：同一 WM_TIMER 也是音频线程日志环的主线程排空点（音频线程零文件 I/O）。
   // **S3**：状态区与旋钮共用这一个 120 ms 定时器（统一刷新，不新增定时器）。
-  if (gui->controls_created || gui->status_created) {
+  // **S4**：歌词列表也挂在同一 tick（版本未变 ⇒ 零成本）。
+  if (gui->controls_created || gui->status_created || gui->lyrics_created) {
     gui->timer_id = SetTimer(hwnd, kTimerRefresh, kRefreshMs, nullptr);
   }
 
@@ -814,6 +884,25 @@ const clap_plugin_gui_t kGuiExt = {
 };
 
 }  // namespace
+
+/// **S4**：跨文件（`plugin_gui_lyrics.cpp`）用的主线程日志入口（等价 `GuiLog`，非匿名命名空间）。
+void GuiLogf(const char* format, ...) {
+  if (!g_log_fn) return;
+  char buf[512];
+  va_list args;
+  va_start(args, format);
+  std::vsnprintf(buf, sizeof(buf), format, args);
+  va_end(args);
+  g_log_fn("%s", buf);
+}
+
+#ifdef _WIN32
+void GuiRelayout(PluginGui* gui) {
+  if (gui && gui->hwnd) LayoutChildren(gui);
+}
+#else
+void GuiRelayout(PluginGui*) {}
+#endif
 
 void GuiInstall(GuiStateFn state_fn, GuiLogFn log_fn) {
   g_state_fn = state_fn;

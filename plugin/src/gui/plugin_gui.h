@@ -124,6 +124,23 @@ struct GuiStatus {
 // `ctx` = `Plugin*`；插件侧实现只读原子（无 I/O / 无锁 / 无阻塞）。
 using GuiStatusFn = void (*)(void* ctx, GuiStatus* out);
 
+// ---------------------------------------------------------------------------
+// **S4：歌词表显示 / 点选** —— 数据源 = 插件自持歌词表（`Plugin::lyrics`，零协议新增）。
+//
+// 与 S3 状态区同族纪律：provider 在宿主 main-thread（GUI `WM_TIMER` / 列表重建）被调用；
+// 音频线程**从不**触碰这些函数。`text` 只在**表版本变化**时被调用（重建列表），
+// 临界区 = 一次条目拷贝（`state_mutex` 只在主线程/状态装载线程之间，音频线程不参与）。
+// 点选去向 = **发 CC 下标事件**（复用 K5 B2 通道；P0 小环 → 音频线程 `PushCc`）。
+// ---------------------------------------------------------------------------
+using GuiLyricsCountFn = uint32_t (*)(void* ctx);
+using GuiLyricsVersionFn = uint32_t (*)(void* ctx);
+using GuiLyricsTextFn = void (*)(void* ctx, uint32_t index, char* out, size_t cap);
+
+constexpr int kGuiLyricsWidth = 120;   // 右栏列表宽度（像素；360×240 内，不扩面板）
+constexpr int kGuiLyricsId = 1200;     // LISTBOX 控件 id（WM_COMMAND / WM_DRAWITEM 共用）
+constexpr int kGuiLyricsRowH = 18;     // 每行高（8pt 小字，自绘固定行高）
+constexpr uint32_t kGuiLyricsMaxRows = 512;  // 列表最多显示条目（超出部分不显示；表本身不变）
+
 struct PluginGui {
   PluginGui() {
     // `last_cc` 用 -1 作"从未收到过"哨兵（float 的 0.0 位模式也是 0，不能当哨兵）。
@@ -199,6 +216,20 @@ struct PluginGui {
   uint64_t status_prev_notes_on = 0; // UI 线程私有：上次看到的起音累计
   int64_t status_last_audio_ms = 0;  // UI 线程私有：最近一次有声块推进的时刻（UI 时钟）
   int64_t status_last_note_ms = 0;   // UI 线程私有：最近一次起音/按住的时刻（UI 时钟）
+
+  // ---- S4：歌词表（LISTBOX；UI 线程私有）+ 点选绑定（[bind] 单一数据源）----
+  bool lyrics_created = false;         // 列表控件已建
+  uint32_t lyric_rows = 0;             // 列表当前条目数
+  uint32_t lyric_version_seen = 0xFFFFFFFFu;  // 上次重建时看到的表版本（哨兵 ⇒ create 后必填）
+  int32_t lyric_selected = -1;         // 最近点选下标（0 基；-1 = 尚未选择）——自持镜像
+  bool lyric_suppress_notify = false;  // 重建期间抑制 WM_COMMAND（防御性；LB_SETCURSEL 本不发通知）
+  int32_t lyric_cc = 20;               // 歌词选择 CC 有效号（env > [bind] cc > 20；-1 = 关闭）
+  int32_t lyric_cc_mode = 0;           // 0 = linear（缺省）；1 = direct
+  int32_t lyric_cc_base = 0;           // direct 模式的减基（引擎 `cc-base`）
+  GuiLyricsCountFn lyrics_count_fn = nullptr;
+  GuiLyricsVersionFn lyrics_version_fn = nullptr;
+  GuiLyricsTextFn lyrics_text_fn = nullptr;
+  void* lyrics_ctx = nullptr;          // = `Plugin*`
 
   // ---- S2b / F-5：音频线程日志环（音频写、主线程读；零文件 I/O）----
   AudioLogRec audio_log[kAudioLogCapacity] = {};
@@ -345,6 +376,9 @@ using GuiStateFn = PluginGui* (*)(const clap_plugin_t* plugin);
 // 日志通道：复用插件既有的落文件 `LogLine`（宿主里看不到 stderr）。
 using GuiLogFn = void (*)(const char* format, ...);
 
+// 主线程日志（GUI 模块内部跨文件用；最终落到插件 `LogLine`）。
+void GuiLogf(const char* format, ...);
+
 // plugin.cpp 在实例化时登记一次：①状态取回；②日志通道。
 void GuiInstall(GuiStateFn state_fn, GuiLogFn log_fn);
 
@@ -355,8 +389,22 @@ void GuiSetKnobs(PluginGui* gui, const GuiKnob* knobs, int count);
 // **K6 S3**：登记状态区数据源（插件侧只读 provider：全原子读，零 I/O / 零锁 / 零阻塞）。
 void GuiSetStatusProvider(PluginGui* gui, void* ctx, GuiStatusFn fn);
 
-// **K6 S3**：登记状态区数据源（插件侧只读 provider：全原子读，零 I/O / 零锁 / 零阻塞）。
-void GuiSetStatusProvider(PluginGui* gui, void* ctx, GuiStatusFn fn);
+// **K6 S4**：登记歌词表数据源（插件自持；零协议新增）。
+// `count`/`version` 只做原子读；`text` 仅在版本变化（重建列表）时逐条调用。
+void GuiSetLyricsSource(PluginGui* gui, void* ctx, GuiLyricsCountFn count, GuiLyricsVersionFn version,
+                        GuiLyricsTextFn text);
+
+// **K6 S4**：歌词点选换算绑定（唯一来源 = `[bind]`；缺省 CC20 / linear / base0）。
+// `mode`：0 = linear（引擎 `round(v×(N−1))`）；1 = direct（`round(v×127) − base`）。
+void GuiSetLyricBinding(PluginGui* gui, int32_t cc, int32_t mode, int32_t base);
+
+// **K6 S4**：歌词列表控件的生命周期 / 布局 / 刷新 / 通知（实现见 plugin_gui_lyrics.cpp）。
+void GuiLyricsCreate(PluginGui* gui, void* parent_hwnd);
+void GuiLyricsLayout(PluginGui* gui, int x, int y, int w, int h);
+void GuiLyricsRefresh(PluginGui* gui);   // 仅当表版本变化时重建；否则零成本返回
+bool GuiLyricsOnCommand(PluginGui* gui, int id, int code);  // 返回 true = 已处理
+void GuiLyricsReset(PluginGui* gui);     // DestroyWindow 之后清 UI 私有状态（控件随父窗销毁）
+void GuiRelayout(PluginGui* gui);        // 重新执行 WM_SIZE 同一套布局（表行数变化后贴合高度）
 
 // CLAP 扩展表（`clap.gui`）。`plugin.cpp::PluginGetExtension` 在 `CLAP_EXT_GUI` 分支返回它。
 const clap_plugin_gui_t* GuiExtensionTable();

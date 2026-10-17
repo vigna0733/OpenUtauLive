@@ -200,3 +200,23 @@
 - **NEXT**：S4 歌词点选（表显示 + 点击发 CC 下标；复用 B2 通道）→ S1c-VST3。remote-controls 仍暂缓。
 
 | F-9 | 终审①勘误：D134"全 relaxed"→"计数 relaxed / 心跳 acquire（OU_LIVE_LOAD）"已改档；②clap_check 退出码未记录 + stderr 包装噪声 → S4 派发叮嘱（reg.ps1 记 exit code + stderr 落盘）；③artifacts 本机留存=既有约定 | 关（F-9=①已办；②③入 S4）|
+
+---
+
+## 25. S4 批落定（2026-10-18）：歌词表显示 / 点选（**零协议新增**）—— K6 主链收官
+
+**基线 HEAD `b0a7ae5`**（S3 关单 `4383f42` + 状态板）；实现在 `plugin/src/gui/plugin_gui.{h,cpp}` + **新源文件** `plugin/src/gui/plugin_gui_lyrics.cpp` + `plugin/src/plugin.cpp`；`plugin/CMakeLists.txt` **+1 行源文件项**（F-2 预先申报生效）。**`plugin/src` 之外源码零 diff**（engine/shared/tools/scripts/kernels、docs/10/11/12 全空）。
+
+| 事项 | 结论 | 证据 |
+|---|---|---|
+| **歌词表 UI** | ✅ 右栏系统 `LISTBOX`（`LBS_OWNERDRAWFIXED` 自绘暗色；**零新增 GDI 对象**）；数据源 = 插件自持 `Plugin::lyrics`（`lyrics_count` + `lyrics_version` 原子；版本变化才重建）；360×240 不变，S3 状态行/页脚整行不挤坏 | `docs/04` **V128**；`artifacts/k6s4/win-lyrics-{3,48}.png` |
+| **点选 ⇒ B2 通道** | ✅ 单击（含同项重按）发 `[bind]` 歌词选择 CC：`linear` = `(k+0.5)/N`、`direct` = `(k+base)/127`（与引擎 round 语义互逆）；缺省 CC20；env > `[bind]` > 20；**插件不持顺位指针** | `docs/07` §11.8 公式表 |
+| **F-2 拆文件** | ✅ 新 `plugin_gui_lyrics.cpp` **278 行**（职责整体外置）；`plugin_gui.cpp` 891→980、`plugin_gui.h` 376→424；判据 = **职责边界**（行数仍 >800，增长有界） | `docs/04` V128 §7（D136） |
+| **验收** | ✅ K 锚全绿（abi **29 行与 S1 零行差**、classic **data `ecd3baee…301b` MATCH**、k3b 8/8、k4a 两源、driver `b2159cc8…`/`7f375629…`、clap_check **exit=0** + stderr 落盘）；点选事件 N=3/48 两表 × linear/direct **4/4 case**、每击事件环 +1；鼠标真实路径 +1、同项重按 +1、滚动条 +0；对拍四通道 **4/4**；GDI/USER **delta=0**；状态区字段不回归 | `artifacts/k6s4/smoke.txt` / `k6s4-reg-*.txt` |
+| **构建指纹** | `ou_live_clap.clap` **173 568 B / `14627D68…`**（S3：167 936 B / `EC919DB8…`） | `docs/04` V128 |
+| **偏差 v38 → v39** | **D135** S4 点选落定（公式/单击/hold 共处）/ **D136** F-2 拆文件执行 | `docs/04` V128 B5 |
+
+- **F-9② 关**：`reg.ps1` 用 `Start-Process -RedirectStandardError` 收 `clap_check` stderr 到 `k6s4-reg-clap-stderr.txt`，退出码写入 `k6s4-reg-clap.txt`（`exit code = 0`）——不再有 NativeCommandError 包装噪声。
+- **顺位共处**：离线仪器证到事件环为止；引擎日志顺带观测到 `歌词选择 CC20 = 21 ⇒ 音素 #1/3「a」（下一个音符用它；顺序指针接到它之后）` 与 direct 同款行 ⇒ 与 K5 B2 判据一致（引擎行为引用 K5，不复测）。
+- **owner 实测一屏**：`docs/07` **§11.8.1**（点第 3 行 → 弹音唱第 3 项；换行立即换；同项重按；长表滚动）。
+- **NEXT**：**S1c-VST3**（clap-wrapper thin，双态 `.clap`+`.vst3`）→ 多 DAW 矩阵（FL + REAPER）。remote-controls 仍暂缓。

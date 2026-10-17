@@ -633,6 +633,10 @@ struct Plugin {
   /// 引擎侧"歌词选择 CC"的**有效号**（env 显式 > `[bind] cc` > 20；-1 = 关闭）。
   /// 插件只用它判定"哪些 CC 不是哑的"（未映射日志）与日志自述；选择语义在引擎侧。
   std::atomic<int32_t> lyric_cc{20};
+  /// **K6 S4**：歌词选择的换算模式/减基（与引擎 `[bind] cc-mode` / `cc-base` 同源；
+  /// 0 = linear（缺省） / 1 = direct）。UI 点选按它把"表下标"换算成 CC 值。
+  std::atomic<int32_t> lyric_cc_mode{0};
+  std::atomic<int32_t> lyric_cc_base{0};
   /// CC 0..127 的"引擎侧有去向"位图（旋钮 / 歌词选择 / 工程状态 cc_map）——音频线程读。
   std::atomic<uint64_t> mapped_cc[2] = {0, 0};
 
@@ -681,6 +685,8 @@ struct Plugin {
   /// **S3**：歌词表条目数的**原子镜像**（GUI 只读；构造时与 `StateLoad` 换表后更新）。
   /// 语义 == `setLyrics` 推送侧的 `lyrics.size()`（引擎收到的就是这张表）——单一真值。
   std::atomic<uint32_t> lyrics_count{0};
+  /// **S4**：歌词表**版本**（换表/装载工程后 +1；GUI 列表据此重建，稳态零拷贝）。
+  std::atomic<uint32_t> lyrics_version{1};
   // 环境变量一旦显式设置，就**压过**工程里保存的旧歌词：否则用户在 FL 工程里存过 `a`，
   // 后面无论怎么设环境变量都会被状态回读覆盖（实测踩到）。
   bool lyrics_pinned = LyricsEnvConfigured();
@@ -940,9 +946,15 @@ void ApplyBindConfig(Plugin* self) {
   }
   self->lyric_cc.store(effective_cc, std::memory_order_relaxed);
 
-  // ---- cc-mode / cc-base（仅日志自述；选择语义在引擎侧）----
+  // ---- cc-mode / cc-base（与引擎同口径：缺省 linear；direct 是新 opt-in 分支）----
   std::string mode = "linear";
   if (!bind_value("cc-mode", &mode) || mode.empty()) mode = "linear";
+  // 与引擎一致：去空白 + 小写（引擎 `ApplyBindRegistry` 用 `Trim().ToLowerInvariant()`）。
+  // 若两侧归一化不一致，S4 点选换算与引擎实际模式会分叉（S2c 起存在，本批顺手对齐）。
+  mode = TrimWs(mode);
+  for (char& ch : mode) {
+    if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+  }
   if (mode != "linear" && mode != "direct") {
     LogLine("[plugin] 表 [bind] cc-mode=`%s` 本批未实现（只认 linear/direct）⇒ 引擎按 linear",
             mode.c_str());
@@ -956,6 +968,12 @@ void ApplyBindConfig(Plugin* self) {
     if (end != base_spec.c_str() && *end == '\0') cc_base = static_cast<int32_t>(v);
     else LogLine("[plugin] 表 [bind] cc-base=`%s` 非法（须整数）⇒ 忽略", base_spec.c_str());
   }
+  // **K6 S4**：把"歌词选择 CC + 换算模式 + 减基"交给 GUI（点选换算的唯一来源 = `[bind]`；
+  // 与引擎同规则：env > [bind] > 20，mode 缺省 linear）。GUI 只读这些值，不改转发。
+  const int32_t mode_code = (mode == "direct") ? 1 : 0;
+  self->lyric_cc_mode.store(mode_code, std::memory_order_relaxed);
+  self->lyric_cc_base.store(cc_base, std::memory_order_relaxed);
+  oulive::GuiSetLyricBinding(&self->gui, effective_cc, mode_code, cc_base);
   RebuildMappedCc(self);
 
   // ---- 启动日志（一眼看清插件侧最终生效值）----
@@ -2288,7 +2306,11 @@ bool StateLoad(const clap_plugin_t* plugin, const clap_istream_t* stream) {
   }
   {
     std::lock_guard<std::mutex> lock(self->state_mutex);
-    if (!lyrics.empty() && !self->lyrics_pinned) self->lyrics = lyrics;
+    bool table_replaced = false;
+    if (!lyrics.empty() && !self->lyrics_pinned) {
+      self->lyrics = lyrics;
+      table_replaced = true;
+    }
     // **S2c-b2**：`[bind] knobs=` 显式配置时，歌词表是绑定真值来源 ⇒ 工程状态里的 `cc=` 行
     // 不得把四旋钮换回旧号（与 `lyrics_pinned` 同精神）。未配置 ⇒ 与 S2b 行为完全一致。
     if (!cc_map.empty() && !self->knobs_pinned) self->cc_map = cc_map;
@@ -2300,6 +2322,9 @@ bool StateLoad(const clap_plugin_t* plugin, const clap_istream_t* stream) {
     if (!voicebank.empty()) self->voicebank = voicebank;
     // **S3**：歌词表可能被工程状态换掉 ⇒ 同步 GUI 状态区的条目数（原子镜像；在锁内取 size）。
     self->lyrics_count.store(static_cast<uint32_t>(self->lyrics.size()), std::memory_order_relaxed);
+    // **S4**：版本在**行数之后** +1（GUI 先见新版本再见旧行数会漏重建）⇒ 列表在
+    // 下个 WM_TIMER 重建；稳态不拷贝。
+    if (table_replaced) self->lyrics_version.fetch_add(1, std::memory_order_relaxed);
   }
   if (self->knobs_pinned && !cc_map.empty()) {
     std::fprintf(stderr,
@@ -2369,6 +2394,30 @@ void PluginGuiStatus(void* ctx, oulive::GuiStatus* out) {
   out->notes_on = self->notes_on_total.load(std::memory_order_relaxed);
 }
 
+// **K6 S4**：歌词表数据源（GUI 列表）。三件事都是**只读**；`text` 只在列表重建（表版本变化）
+// 时被主线程调用。`state_mutex` 只服务主线程/状态装载线程/看门狗（音频线程从不触碰）⇒
+// 这里的短暂持锁**不可能**阻塞音路；临界区 = 一次条目拷贝（不是每 120 ms 都发生）。
+uint32_t PluginGuiLyricsCount(void* ctx) {
+  auto* self = static_cast<Plugin*>(ctx);
+  return self ? self->lyrics_count.load(std::memory_order_relaxed) : 0u;
+}
+
+uint32_t PluginGuiLyricsVersion(void* ctx) {
+  auto* self = static_cast<Plugin*>(ctx);
+  return self ? self->lyrics_version.load(std::memory_order_relaxed) : 0u;
+}
+
+void PluginGuiLyricsText(void* ctx, uint32_t index, char* out, size_t cap) {
+  if (!out || cap == 0) return;
+  out[0] = '\0';
+  auto* self = static_cast<Plugin*>(ctx);
+  if (!self) return;
+  std::lock_guard<std::mutex> lock(self->state_mutex);
+  if (index < self->lyrics.size()) {
+    std::snprintf(out, cap, "%s", self->lyrics[index].c_str());
+  }
+}
+
 const clap_plugin_t* FactoryCreate(const clap_plugin_factory_t*, const clap_host_t* host, const char* plugin_id) {
   if (std::strcmp(plugin_id, kDescriptor.id) != 0) return nullptr;
   auto* self = new Plugin();
@@ -2382,6 +2431,9 @@ const clap_plugin_t* FactoryCreate(const clap_plugin_factory_t*, const clap_host
   self->gui.param_sink = &PluginGuiParamSink;
   // **K6 S3**：状态区的插件侧数据源（只读自持原子；GUI `WM_TIMER` 调用）。
   oulive::GuiSetStatusProvider(&self->gui, self, &PluginGuiStatus);
+  // **K6 S4**：歌词表数据源（列表显示；零协议新增——取插件自持表，不查引擎）。
+  oulive::GuiSetLyricsSource(&self->gui, self, &PluginGuiLyricsCount, &PluginGuiLyricsVersion,
+                             &PluginGuiLyricsText);
   // **K6 S2c-b2**：`[bind]` 接线 —— 四旋钮 CC（默认 `kCcMap`，可被 `[bind] knobs=` 换绑）
   // + 歌词选择 CC 的有效号/映射位图。**参数表 / 参数 ID 0..4 零变化**（Q16）。
   ApplyBindConfig(self);
