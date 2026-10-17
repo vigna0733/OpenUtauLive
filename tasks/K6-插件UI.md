@@ -198,3 +198,5 @@
 - **owner 实测**：状态行专项一屏见 `docs/07` **§11.7.1**（停手 ~30 s → `idle`；演奏 → `live`；拔引擎 → `idle` 不崩；`xruns` 随卡顿增长）。
 - **仍待 owner 真机**（承 §23）：FL `Last tweaked` → `Link to controller` 成功一屏（`docs/07` §11.6.4）；S3 状态行截图复判。
 - **NEXT**：S4 歌词点选（表显示 + 点击发 CC 下标；复用 B2 通道）→ S1c-VST3。remote-controls 仍暂缓。
+
+| F-9 | 终审①勘误：D134"全 relaxed"→"计数 relaxed / 心跳 acquire（OU_LIVE_LOAD）"已改档；②clap_check 退出码未记录 + stderr 包装噪声 → S4 派发叮嘱（reg.ps1 记 exit code + stderr 落盘）；③artifacts 本机留存=既有约定 | 关（F-9=①已办；②③入 S4）|

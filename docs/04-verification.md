@@ -4823,7 +4823,7 @@ idle  : engine: idle | lyrics: 3 | CC 1/11/2/4 | xruns: 0   （停止供块 2.4 
 
 **D133** **S3 状态区落定（零协议新增）**：状态行 = `engine: <live|idle|off> | lyrics: N | CC d/d/d/d | xruns: N`，位于页脚正上方一行（360×240 不变，沿用 S2b 三列/省略号/暗色规范）。**全部字段 = 插件自持值**：`shm.IsOpen()` + header 心跳 + `process_audio_blocks`/`active_notes`/`notes_on_total`/`underruns`/`lyrics_count`/`knob_cc[]`。**不做** `stats` 轮询、**不新增**控制面连接、**不接**参数快照块；`engine` 三态判据固化（心跳 2 s / 有声块 1.5 s / 演奏窗口 2 s）。`off` 仅 = shm 未打开；引擎被杀/空闲 ⇒ `idle`（看门狗自愈属既有行为）。
 
-**D134** **状态刷新数据流（原子读 / 自持单源）**：音频线程只写既有 relaxed 原子计数；GUI `WM_TIMER`（120 ms）经 `PluginGuiStatus` **只读**这些值（+ shm header 心跳的 `OU_LIVE_LOAD` 原子读）⇒ 纯算术 + `SetDlgItemTextA`。状态路径**零文件 I/O / 零锁 / 零阻塞等待 / 零分配**；不新增定时器；音频线程源码本批零改动。与音频线程共享的计数按 `AudioLog` 同族纪律（relaxed，仅显示，不建立音路次序）。
+**D134** **状态刷新数据流（原子读 / 自持单源）**：音频线程只写既有 relaxed 原子计数〔终审①勘误：计数 relaxed、心跳读 **acquire**（`OU_LIVE_LOAD`）——"全 relaxed"表述不实，特此收紧〕；GUI `WM_TIMER`（120 ms）经 `PluginGuiStatus` **只读**这些值（+ shm header 心跳的 `OU_LIVE_LOAD` acquire 原子读）⇒ 纯算术 + `SetDlgItemTextA`。状态路径**零文件 I/O / 零锁 / 零阻塞等待 / 零分配**；不新增定时器；音频线程源码本批零改动。与音频线程共享的计数按 `AudioLog` 同族纪律（relaxed，仅显示，不建立音路次序）。
 
 > D124–D132 等历史条目一字不动（承接 v18…v37）。
 
