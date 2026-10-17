@@ -4929,7 +4929,7 @@ GUI 主线程（宿主窗口泵）                    音频线程 process()
 | S4-b | **点选 → 事件环**（N=3 / N=48 两表；linear + direct） | ✅ 4 个 case 全过：`linear3` k=0/1/2 → CC20 `v=0.166667/0.500000/0.833333`；`linear48` k=0/24/47 → `0.010417/0.510417/0.989583`；`bind3`（[bind] cc=75/direct/base=1）k=0/1/2 → raw 1/2/3；`bind48` k=0/24/47 → raw 1/25/48。每击事件环 **恰好 +1**、`a` = 对应 CC、引擎回算下标 = k | `artifacts/k6s4/smoke.txt` |
 | S4-c | **与顺位共处 / 引擎取词** | ✅ 插件只发 CC（不持顺位）；顺带观测到引擎日志：`歌词选择 CC20 = 21 ⇒ 音素 #1/3「a」（下一个音符用它；顺序指针接到它之后）`、`歌词选择（direct）CC75 = 1 − base 1 ⇒ 音素 #1/48「row01」（…顺序指针接到它之后）` ⇒ 与 K5 B2 判据一致（门=事件环；引擎行为引用 K5 证据） | `smoke-linear3.log` / `smoke-bind48.log` |
 | S4-d | **对拍四通道 memcmp 4/4** | ✅ 拨 knobs：事件环新增 8（UI 4 + MIDI 4），四通道逐字节相同（4/4） | `smoke.txt` |
-| S4-e | **GDI/USER delta=0（含 LISTBOX）** | ✅ GDI `before=1 after=1`、USER `3→3`（50 开/关循环）；destroy 后 `TRACKBAR=0 / LISTBOX=0`；列表自绘只用系统刷/既有字体（不新增 GDI 对象） | `smoke.txt` + 截图 |
+| S4-e | **GDI/USER delta=0（含 LISTBOX）** | ✅ GDI `10→10`、USER `17→15`（raw 实测；〔终审③勘误：原写 `1→1`/`3→3` 措辞不实——两计数均不增长、结论成立，但 USER 非零差如实补记〕）；50 开/关循环；destroy 后 `TRACKBAR=0 / LISTBOX=0`；列表自绘只用系统刷/既有字体（不新增 GDI 对象） | `smoke.txt` + 截图 |
 | S4-f | **鼠标真实路径** | ✅ 直接投递 `WM_LBUTTONDOWN/UP`：每次恰好 +1；**同项重按 +1**；滚动条区域点击 **+0** | `smoke.txt` |
 | S4-g | **状态区字段不回归** | ✅ `lyrics: 3/48`、`CC 1/11/2/4`（bind `71/72/73/74`）、`engine off/idle/live`、`xruns` 与 header `underrun_count` 同源（拔引擎 0→2） | 同上 |
 | S4-h | **`plugin/src` 外零 diff** | ✅ 源码 diff = `plugin/CMakeLists.txt`（+1 源文件项）+ `plugin/src/**` 4 个文件（1 新增）；其余源码目录空 | `git status` / `git diff --stat` |
