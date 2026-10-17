@@ -1148,6 +1148,9 @@ void PluginDeactivate(const clap_plugin_t* plugin) {
   //   ② **引擎自己空闲超时退出**（`OULIVE_IDLE_EXIT_S`，默认 60 s；见 EngineHost 主循环）
   //      ⇒ 即使宿主既不 deactivate 也不 destroy，泄漏也是有界的、会自行回收。
   self->engine_ready.store(false, std::memory_order_release);
+  // **F-5**：deactivate 是主线程 ⇒ 这里顺手排空音频线程日志环（音频线程零文件 I/O 的兜底落盘点；
+  // GUI 未开/宿主不泵 `WM_TIMER` 时，这里至少把环里剩余的诊断落盘）。
+  oulive::GuiFlushLog(&self->gui);
   LogLine("[plugin] deactivate：保留引擎与共享内存（供复用；引擎空闲会自行退出）");
 }
 
@@ -1391,13 +1394,14 @@ void HandleClapEvent(Plugin* self, const clap_event_header_t* header, int64_t ba
         if (d1 == 123 || d1 == 120) {
           PushNote(self, OU_LIVE_EV_PANIC, 0, 1, 0.0f, when);   // V80：b=1 表示"宿主明确要求全部关闭"⇒ 可作废排队
           self->active_notes.store(0);
-          LogLine("[plugin] 收到 CC %u（全部音符关闭）⇒ 通知引擎释放全部发声", d1);
+          self->gui.AudioLog("[plugin] 收到 CC %u（全部音符关闭）⇒ 通知引擎释放全部发声", d1);  // F-5：环（非文件 I/O）
         } else {
           PushCc(self, d1, d2 / 127.0f, when);   // 参数曲线在引擎侧按 setMapping 解释
           // 把前若干个 CC 记进日志：真机上"宿主到底发了什么"只能靠它（以前完全看不到 ✗）
           static std::atomic<uint32_t> logged_cc{0};
           if (logged_cc.fetch_add(1) < 16) {
-            LogLine("[plugin] MIDI CC %u = %u（通道 %u）", d1, d2, midi->data[0] & 0x0F);
+            self->gui.AudioLog("[plugin] MIDI CC %u = %u（通道 %u）", d1, d2,
+                               midi->data[0] & 0x0F);  // F-5：环（非文件 I/O）
           }
         }
       }
@@ -1415,8 +1419,8 @@ void HandleClapEvent(Plugin* self, const clap_event_header_t* header, int64_t ba
         PushParam(self, static_cast<uint32_t>(pv->param_id), pv->value, when);
         static std::atomic<uint32_t> logged_params{0};
         if (logged_params.fetch_add(1) < 8) {
-          LogLine("[plugin] 参数事件 param_id=%u value=%.3f（已转发给引擎）",
-                  static_cast<unsigned>(pv->param_id), pv->value);
+          self->gui.AudioLog("[plugin] 参数事件 param_id=%u value=%.3f（已转发给引擎）",
+                             static_cast<unsigned>(pv->param_id), pv->value);  // F-5：环（非文件 I/O）
         }
       }
       break;
@@ -1447,9 +1451,10 @@ clap_process_status PluginProcess(const clap_plugin_t* plugin, const clap_proces
     self->gui.DrainCc([self, pos](int32_t cc, float value) {
       const int raw = static_cast<int>(value * 127.0f + 0.5f);
       // 有界日志（音频线程内只打前若干条，避免拖动刷屏）。**`gui→cc` 行 = PushCc 被调的直接证据**。
+      // **F-5**：音频线程**零文件 I/O** —— 只写无锁日志环（`AudioLog`），由主线程排空后落盘。
       if (logged_gui_cc.fetch_add(1, std::memory_order_relaxed) < 64) {
-        LogLine("[plugin] gui→cc ch=%d value=%d norm=%.6f when=%lld", cc, raw,
-                static_cast<double>(value), static_cast<long long>(pos));
+        self->gui.AudioLog("[plugin] gui→cc ch=%d value=%d norm=%.6f when=%lld", cc, raw,
+                           static_cast<double>(value), static_cast<long long>(pos));
       }
       PushCc(self, cc, value, pos);
     });
@@ -1480,7 +1485,8 @@ clap_process_status PluginProcess(const clap_plugin_t* plugin, const clap_proces
         ev.sample_time = pos;
         if (self->shm.PushEvent(ev)) {
           self->idle_panic_sent = true;
-          LogLine("[plugin] 已无按键按住（持续 200 ms）⇒ 通知引擎释放残留发声（防漏发 note_off）");
+          self->gui.AudioLog(
+              "[plugin] 已无按键按住（持续 200 ms）⇒ 通知引擎释放残留发声（防漏发 note_off）");  // F-5：环（非文件 I/O）
         }
       }
     } else {
@@ -1517,8 +1523,8 @@ clap_process_status PluginProcess(const clap_plugin_t* plugin, const clap_proces
     self->process_bad_buffer.fetch_add(1);
     static std::atomic<uint32_t> warned{0};
     if (warned.fetch_add(1) == 0) {
-      LogLine("[plugin] **宿主给的音频缓冲无法写入**（data32=%p data64=%p channels=%u）",
-              buffer.data32, buffer.data64, buffer.channel_count);
+      self->gui.AudioLog("[plugin] **宿主给的音频缓冲无法写入**（data32=%p data64=%p channels=%u）",
+                         buffer.data32, buffer.data64, buffer.channel_count);  // F-5：环（非文件 I/O）
     }
     return CLAP_PROCESS_CONTINUE;
   }
@@ -1546,15 +1552,17 @@ clap_process_status PluginProcess(const clap_plugin_t* plugin, const clap_proces
       if (logged.fetch_add(1) < 12) {
         // 注意按类型取值：早先一律按 note 结构体解释，收到 MIDI 事件时会打出看不懂的
         // "key=24 vel=0"（其实那是 port 字段），把排查带偏过。
+        // **F-5**：以下三行是音频线程诊断 —— 走无锁日志环（`AudioLog`），**零文件 I/O**。
         if (header->type == CLAP_EVENT_NOTE_ON || header->type == CLAP_EVENT_NOTE_OFF) {
           const auto* note = reinterpret_cast<const clap_event_note_t*>(header);
-          LogLine("[plugin] 音符事件 type=%u key=%d vel=%.3f", header->type, note->key, note->velocity);
+          self->gui.AudioLog("[plugin] 音符事件 type=%u key=%d vel=%.3f", header->type, note->key,
+                             note->velocity);
         } else if (header->type == CLAP_EVENT_MIDI) {
           const auto* midi = reinterpret_cast<const clap_event_midi_t*>(header);
-          LogLine("[plugin] MIDI 事件 status=0x%02X d1=%u d2=%u", midi->data[0], midi->data[1],
-                  midi->data[2]);
+          self->gui.AudioLog("[plugin] MIDI 事件 status=0x%02X d1=%u d2=%u", midi->data[0],
+                             midi->data[1], midi->data[2]);
         } else {
-          LogLine("[plugin] 其它事件 type=%u size=%u", header->type, header->size);
+          self->gui.AudioLog("[plugin] 其它事件 type=%u size=%u", header->type, header->size);
         }
       }
       HandleClapEvent(self, header, pos);
@@ -1566,8 +1574,8 @@ clap_process_status PluginProcess(const clap_plugin_t* plugin, const clap_proces
   {
     const uint64_t calls = self->process_calls.load();
     if (calls != 0 && calls % 256 == 0) {
-      LogLine("[plugin] 诊断：process %llu 次／有声块 %llu／静音块 %llu／欠载 %llu／缓冲不可用 %llu"
-              "／起音 %llu／停音 %llu／按住中 %lld／事件环溢出 %llu",
+      self->gui.AudioLog("[plugin] 诊断：process %llu 次／有声块 %llu／静音块 %llu／欠载 %llu／缓冲不可用 %llu"
+              "／起音 %llu／停音 %llu／按住中 %lld／事件环溢出 %llu",  // F-5：环（非文件 I/O）
               static_cast<unsigned long long>(calls),
               static_cast<unsigned long long>(self->process_audio_blocks.load()),
               static_cast<unsigned long long>(self->process_silent_blocks.load()),
@@ -1586,7 +1594,8 @@ clap_process_status PluginProcess(const clap_plugin_t* plugin, const clap_proces
     std::memset(self->scratch, 0, sizeof(float) * frames * 2);
     write_output(self->scratch, frames);
     static std::atomic<uint32_t> not_ready_logged{0};
-    if (not_ready_logged.fetch_add(1) == 0) LogLine("[plugin] 引擎尚未就绪，本块输出静音");
+    if (not_ready_logged.fetch_add(1) == 0)
+      self->gui.AudioLog("[plugin] 引擎尚未就绪，本块输出静音");  // F-5：环（非文件 I/O）
     return CLAP_PROCESS_CONTINUE;
   }
   const int got = self->shm.ReadAudio(pos, self->scratch, static_cast<int>(frames));
@@ -1600,8 +1609,8 @@ clap_process_status PluginProcess(const clap_plugin_t* plugin, const clap_proces
       if (now_ms2 - self->last_read_fail_log_ms > 1000) {
         self->last_read_fail_log_ms = now_ms2;
         const int64_t write_head = self->shm.AudioWriteHead();
-        LogLine("[plugin] 读音频失败：pos=%lld frames=%u 写头=%lld ⇒ 需要 %lld，"
-                "缺 %lld ｜ 欠载=%llu",
+        self->gui.AudioLog("[plugin] 读音频失败：pos=%lld frames=%u 写头=%lld ⇒ 需要 %lld，"
+                "缺 %lld ｜ 欠载=%llu",  // F-5：环（非文件 I/O）
                 static_cast<long long>(pos), frames, static_cast<long long>(write_head),
                 static_cast<long long>(pos + static_cast<int64_t>(frames)),
                 static_cast<long long>(pos + static_cast<int64_t>(frames) - write_head),
@@ -1636,7 +1645,8 @@ clap_process_status PluginProcess(const clap_plugin_t* plugin, const clap_proces
     if (offline_like) {
       static std::atomic<uint32_t> offline_logged{0};
       if (offline_logged.fetch_add(1) < 3) {
-        LogLine("[plugin] 判定为离线导出（索要速度 %.2fx 实时），改为等待引擎供数", rate_ratio);
+        self->gui.AudioLog("[plugin] 判定为离线导出（索要速度 %.2fx 实时），改为等待引擎供数",
+                           rate_ratio);  // F-5：环（非文件 I/O）
       }
       // 上限 3 s/块：导出比实时快 10–20 倍，而引擎只有 3–8 倍实时 ⇒ 必须给它时间。
       // 实时路径进不到这里（三重条件里的"索要速度快于实时"在正常播放时不成立）。
@@ -1655,10 +1665,10 @@ clap_process_status PluginProcess(const clap_plugin_t* plugin, const clap_proces
       }
       static std::atomic<uint32_t> offline_fail_logged{0};
       if (offline_fail_logged.fetch_add(1) < 3) {
-        LogLine("[plugin] 离线等待 %lld ms 仍无数据（写头=%lld 需要=%lld）",
-                static_cast<long long>(waited_ms),
-                static_cast<long long>(self->shm.AudioWriteHead()),
-                static_cast<long long>(pos + frames));
+        self->gui.AudioLog("[plugin] 离线等待 %lld ms 仍无数据（写头=%lld 需要=%lld）",
+                           static_cast<long long>(waited_ms),
+                           static_cast<long long>(self->shm.AudioWriteHead()),
+                           static_cast<long long>(pos + frames));  // F-5：环（非文件 I/O）
       }
     }
     self->underruns.fetch_add(1);

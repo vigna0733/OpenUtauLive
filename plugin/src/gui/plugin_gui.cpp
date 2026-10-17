@@ -40,17 +40,30 @@ GuiLogFn g_log_fn = nullptr;
 unsigned g_class_seq = 0;
 
 // 静态内容尺寸（MVP 固定 1.0 缩放、不可缩放；U2/U3 未查证项在 S1/S2 之外）。
-// **S2 基础尺寸 ~320×200**（派发文本）；宿主不发 resize 就固定用这个尺寸。
-constexpr uint32_t kGuiWidth = 320;
-constexpr uint32_t kGuiHeight = 200;
+// **S2b 基础尺寸 360×240**（发布方裁定 §18 规范块）；宿主不发 resize 就固定用这个尺寸。
+constexpr uint32_t kGuiWidth = 360;
+constexpr uint32_t kGuiHeight = 240;
+
+// **S2b 布局参数（规范块：WM_SIZE 内布局参数化）**——全部为物理像素（1.0 缩放）。
+constexpr int kMargin = 10;        // 四周边距
+constexpr int kTitleNameH = 18;    // 标题第一行（名）
+constexpr int kTitleBuildH = 16;   // 标题第二行（版本/build，小灰字）
+constexpr int kRowH = 28;          // 每行高
+constexpr int kLabelW = 92;        // 标签列宽（右对齐）
+constexpr int kValueW = 56;        // 数值列宽（右对齐、固定字宽输出）
+constexpr int kColGap = 6;         // 列间空隙
+constexpr int kFooterH = 16;       // 页脚 mode 行高
+constexpr int kStaticH = 18;       // 标签/数值静文字高度（行内垂直居中）
+constexpr int kTrackH = 22;        // 滑条高度（行内垂直居中）
 
 // 控件 id
 constexpr int kIdTitle = 1001;
-constexpr int kIdMode = 1003;              // 诊断行（embedded/floating）
+constexpr int kIdBuild = 1002;             // 版本/build 行（S2b 标题第二行）
+constexpr int kIdMode = 1003;              // 页脚诊断行（embedded/floating）
 constexpr int kIdKnobNameBase = 1100;      // 1100..1103
 constexpr int kIdKnobValueBase = 1110;     // 1110..1113
 constexpr int kIdKnobTrackBase = 1120;     // 1120..1123
-constexpr UINT_PTR kTimerRefresh = 1;      // WM_TIMER：定时刷新自持 CC 显示
+constexpr UINT_PTR kTimerRefresh = 1;      // WM_TIMER：定时刷新自持 CC 显示 + 排空音频线程日志
 constexpr UINT kRefreshMs = 120;
 
 // 参数序号 → 西文短名（与 plugin.cpp `kParams` 名称一致）。
@@ -91,56 +104,108 @@ HINSTANCE ModuleInstance() {
 /// 进程当前 GDI 句柄数（S1-4/S2-c 证据：create/destroy 各打一次）。
 DWORD GdiObjectCount() { return GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS); }
 
-/// 让"标题 / 四旋钮行 / 模式行"跟随客户区宽度重排（embedded 下宿主会改尺寸）。
+// **S2b 暗色配色（贴 FL 暗面板）**——全部经 WM_CTLCOLORSTATIC / WM_ERASEBKGND 自填刷。
+constexpr COLORREF kColBg = RGB(28, 30, 34);
+constexpr COLORREF kColText = RGB(200, 204, 210);
+constexpr COLORREF kColValue = RGB(120, 220, 255);  // 数值突出
+constexpr COLORREF kColMuted = RGB(140, 144, 150);  // build 行 / 页脚
+constexpr COLORREF kColTitle = RGB(228, 231, 236);
+
+/// **F-5**：主线程排空音频线程日志环（`AudioLog` 的消费者），经 `LogLine` 落盘。
+/// 队列积压的丢弃数一并说明（诊断；**不影响音路**）。
+void FlushAudioLog(PluginGui* gui) {
+  if (!gui || !g_log_fn) return;
+  // 环里存的是**原始文本**（音频线程已格式化），这里只负责落盘（主线程 ⇒ 允许文件 I/O）。
+  const uint32_t n = gui->DrainAudioLog([](const char* msg) { g_log_fn("%s", msg); });
+  gui->audio_log_flushed += n;
+  const uint64_t dropped = gui->audio_log_dropped.load(std::memory_order_relaxed);
+  if (dropped > 0) {
+    static uint64_t reported = 0;
+    if (dropped != reported) {
+      reported = dropped;
+      g_log_fn("[plugin] 音频线程日志丢弃累计 %llu 条（主线程未及时排空；纯诊断）",
+               static_cast<unsigned long long>(dropped));
+    }
+  }
+}
+
+/// 让"标题两行 / 四旋钮行 / 页脚 mode 行"跟随客户区重排（embedded 下宿主会改尺寸）。
+/// **三列固定布局**：标签列 92（右对齐）| 滑条列填满 | 数值列 56（右对齐）。全部行**共用中轴**
+/// （`cy`）⇒ 标签/数值/滑条垂直居中一致（S2b 糙点 e）。
 void LayoutChildren(PluginGui* gui) {
   if (!gui || !gui->hwnd) return;
   HWND hwnd = static_cast<HWND>(gui->hwnd);
   RECT rc{};
   GetClientRect(hwnd, &rc);
-  const int w = rc.right > 16 ? rc.right : 16;
-  const int h = rc.bottom > 16 ? rc.bottom : 16;
+  int w = rc.right;
+  int h = rc.bottom;
+  if (w < 1) w = 1;
+  if (h < 1) h = 1;
 
-  const int title_h = 20;
-  const int mode_h = 16;
-  const int top = 6 + title_h + 6;              // 标题之下
-  const int bottom = 4 + mode_h + 4;            // 模式行之上
-  if (HWND t = GetDlgItem(hwnd, kIdTitle)) MoveWindow(t, 8, 6, w - 16, title_h, TRUE);
+  const int M = kMargin;
+  // 顶部两行紧凑标题（名 + 版本）
+  if (HWND t = GetDlgItem(hwnd, kIdTitle))
+    MoveWindow(t, M, M, w - 2 * M, kTitleNameH, TRUE);
+  if (HWND b = GetDlgItem(hwnd, kIdBuild))
+    MoveWindow(b, M, M + kTitleNameH, w - 2 * M, kTitleBuildH, TRUE);
+
+  const int rows_top = M + kTitleNameH + kTitleBuildH + 8;
+  const int footer_top = h - M - kFooterH;
 
   const int rows = gui->knob_count > 0 ? gui->knob_count : 0;
   if (rows > 0) {
-    int avail = h - top - bottom;
-    if (avail < rows * 28) avail = rows * 28;
-    const int row_h = avail / rows;
-    const int val_w = 68;
-    const int name_w = 124;
-    const int track_x = 8 + name_w + 4;
-    int track_w = w - track_x - val_w - 8;
-    if (track_w < 40) track_w = 40;
+    int row_h = kRowH;
+    int avail = footer_top - rows_top - 6;
+    if (avail < rows * 20) row_h = 20;   // 极小面板：压缩行高（不重叠、不越界）
+    const int block_h = rows * row_h;
+    int y0 = rows_top;
+    if (avail > block_h) y0 = rows_top + (avail - block_h) / 2;   // 行块在标题与页脚之间居中
+    if (y0 < rows_top) y0 = rows_top;
+
+    const int track_x = M + kLabelW + kColGap;
+    int track_w = (w - 2 * M) - kLabelW - kValueW - 2 * kColGap;
+    if (track_w < 30) track_w = 30;
+    const int value_x = w - M - kValueW;
+
     for (int i = 0; i < rows; ++i) {
-      const int y = top + i * row_h;
-      const int cy = y + (row_h - 20) / 2;
+      const int cy = y0 + i * row_h + row_h / 2;
       if (HWND n = GetDlgItem(hwnd, kIdKnobNameBase + i))
-        MoveWindow(n, 8, cy, name_w, 18, TRUE);
-      if (HWND v = GetDlgItem(hwnd, kIdKnobValueBase + i))
-        MoveWindow(v, w - val_w - 4, cy, val_w, 18, TRUE);
+        MoveWindow(n, M, cy - kStaticH / 2, kLabelW, kStaticH, TRUE);
       if (HWND tb = GetDlgItem(hwnd, kIdKnobTrackBase + i))
-        MoveWindow(tb, track_x, y + (row_h - 24) / 2, track_w, 24, TRUE);
+        MoveWindow(tb, track_x, cy - kTrackH / 2, track_w, kTrackH, TRUE);
+      if (HWND v = GetDlgItem(hwnd, kIdKnobValueBase + i))
+        MoveWindow(v, value_x, cy - kStaticH / 2, kValueW, kStaticH, TRUE);
     }
   }
-  if (HWND m = GetDlgItem(hwnd, kIdMode)) MoveWindow(m, 8, h - mode_h - 4, w - 16, mode_h, TRUE);
+  if (HWND m = GetDlgItem(hwnd, kIdMode)) MoveWindow(m, M, h - M - kFooterH, w - 2 * M, kFooterH, TRUE);
 }
 
+/// 页脚 mode 行（**S2b：缩为单行小字**，三词级 + 省略号兜底）。
 void SetModeLine(PluginGui* gui) {
   if (!gui || !gui->hwnd) return;
-  char line[160];
+  const char* line = "mode: embedded";
   if (gui->is_floating) {
-    std::snprintf(line, sizeof(line), "mode: floating (owner %p)", gui->parent);
-  } else if (gui->parent) {
-    std::snprintf(line, sizeof(line), "mode: embedded (parent %p)", gui->parent);
-  } else {
-    std::snprintf(line, sizeof(line), "mode: embedded (waiting for set_parent)");
+    line = "mode: floating";
+  } else if (!gui->parent) {
+    line = "mode: embedded (waiting)";
   }
   SetDlgItemTextA(static_cast<HWND>(gui->hwnd), kIdMode, line);
+}
+
+/// **S2b 字体**：CreateFont Segoe UI；失败回退系统 `DEFAULT_GUI_FONT`（stock，不得 delete）。
+HFONT MakeFont(int point_size, bool* is_stock) {
+  HFONT f = CreateFontA(-MulDiv(point_size, 96, 72), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                         DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                         CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, "Segoe UI");
+  if (!f) {
+    if (is_stock) *is_stock = true;
+    return static_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
+  }
+  return f;
+}
+
+void ApplyFont(HWND control, void* font) {
+  if (control && font) SendMessageA(control, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
 }
 
 /// 数值标签：归一化（0..1，照 CC 现行"线性"口径）+ 原始 CC 值（0..127）。
@@ -222,10 +287,37 @@ LRESULT CALLBACK GuiWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       return 0;
     }
     case WM_TIMER:
-      if (wp == kTimerRefresh) RefreshAllKnobs(gui);
+      if (wp == kTimerRefresh) {
+        RefreshAllKnobs(gui);
+        FlushAudioLog(gui);  // **F-5**：主线程周期性排空音频线程日志环（音频线程零文件 I/O）
+      }
       return 0;
-    case WM_ERASEBKGND:
-      return 1;  // 背景由窗口类画刷擦除；避免闪烁
+    case WM_ERASEBKGND: {
+      // **S2b**：自填暗色背景刷（不再依赖系统 COLOR_BTNFACE）。
+      if (gui && gui->brush_bg) {
+        RECT rc{};
+        GetClientRect(hwnd, &rc);
+        FillRect(reinterpret_cast<HDC>(wp), &rc, static_cast<HBRUSH>(gui->brush_bg));
+      }
+      return 1;
+    }
+    case WM_CTLCOLORSTATIC: {
+      // **S2b 配色**：标签/数值/标题/页脚统一暗底 + 分档文字色；数值突出、页脚灰。
+      if (!gui || !gui->brush_bg) break;
+      HDC hdc = reinterpret_cast<HDC>(wp);
+      const int id = GetDlgCtrlID(reinterpret_cast<HWND>(lp));
+      SetBkMode(hdc, TRANSPARENT);
+      COLORREF col = kColText;
+      if (id >= kIdKnobValueBase && id < kIdKnobValueBase + kGuiKnobCount) {
+        col = kColValue;
+      } else if (id == kIdTitle) {
+        col = kColTitle;
+      } else if (id == kIdBuild || id == kIdMode) {
+        col = kColMuted;
+      }
+      SetTextColor(hdc, col);
+      return reinterpret_cast<LRESULT>(static_cast<HBRUSH>(gui->brush_bg));
+    }
     case WM_CLOSE:
       // 用户关浮窗 = 隐藏（不销毁资源；资源只由 destroy() 释放）。
       ShowWindow(hwnd, SW_HIDE);
@@ -243,7 +335,14 @@ HWND CreateStatic(HWND parent, int id, const char* text, DWORD extra_style) {
                          ModuleInstance(), nullptr);
 }
 
+/// **S2b**：静态文字统一加**省略号样式**（SS_ENDELLIPSIS）+ SS_NOPREFIX ⇒ 再不会截半字。
+DWORD StaticStyle(bool right_align) {
+  return (right_align ? SS_RIGHT : SS_LEFT) | SS_ENDELLIPSIS | SS_NOPREFIX;
+}
+
 /// **S2**：系统滑条（Common Controls `msctls_trackbar32`）。范围 = 原始 CC 0..127。
+/// **S2b**：`TBS_HORZ|TBS_NOTICKS`（去刻度毛边）+ `TBM_SETPAGESIZE=1` + `TBM_SETTHUMBLENGTH=14`
+/// ⇒ 拇指可到端点、观感更贴（**不杠自绘滑块**，本体仍走系统样式）。
 HWND CreateTrackbar(HWND parent, int id, int pos) {
   HWND tb = CreateWindowExA(0, "msctls_trackbar32", "",
                             WS_CHILD | WS_VISIBLE | TBS_HORZ | TBS_NOTICKS, 0, 0, 10, 10, parent,
@@ -251,6 +350,8 @@ HWND CreateTrackbar(HWND parent, int id, int pos) {
                             nullptr);
   if (tb) {
     SendMessageA(tb, TBM_SETRANGE, TRUE, MAKELPARAM(0, 127));
+    SendMessageA(tb, TBM_SETPAGESIZE, 0, 1);
+    SendMessageA(tb, TBM_SETTHUMBLENGTH, 14, 0);
     if (pos < 0) pos = 0;
     if (pos > 127) pos = 127;
     SendMessageA(tb, TBM_SETPOS, TRUE, pos);
@@ -258,9 +359,40 @@ HWND CreateTrackbar(HWND parent, int id, int pos) {
   return tb;
 }
 
+/// 释放本实例建的 GDI 资源（背景刷 + 两个字体；stock 字体不删）。幂等。
+/// **S2b 对账**：逐条记 `DeleteObject` 成败（CreateFont/CreateSolidBrush ↔ DeleteObject）。
+void DestroyGuiResources(PluginGui* gui) {
+  if (!gui) return;
+  const bool any = gui->brush_bg || gui->font_main || gui->font_small;
+  int deleted = 0;
+  int failed = 0;
+  auto del = [&](const char* name, void* obj, bool stock) {
+    if (!obj || stock) return;  // stock 对象（DEFAULT_GUI_FONT）不删
+    if (DeleteObject(static_cast<HGDIOBJ>(obj))) {
+      ++deleted;
+    } else {
+      ++failed;
+      GuiLog("[plugin] gui: **DeleteObject 失败** %s=%p err=%lu", name, obj, GetLastError());
+    }
+  };
+  del("font9", gui->font_main, gui->font_main_stock);
+  del("font8", gui->font_small, gui->font_small_stock);
+  del("brush", gui->brush_bg, false);
+  if (any) {
+    GuiLog("[plugin] gui: 外观资源 destroy：DeleteObject 成功 %d / 失败 %d（字体 <-> 刷全释放）",
+           deleted, failed);
+  }
+  gui->font_main = nullptr;
+  gui->font_small = nullptr;
+  gui->font_main_stock = false;
+  gui->font_small_stock = false;
+  gui->brush_bg = nullptr;
+}
+
 /// create/destroy 共用的销毁路径（幂等）。
 void DestroyGui(PluginGui* gui) {
   if (!gui) return;
+  FlushAudioLog(gui);  // **F-5**：窗口还在时把音频线程环里的诊断落盘（随后不再有主线程泵）
   if (gui->hwnd) {
     if (gui->timer_id) {
       KillTimer(static_cast<HWND>(gui->hwnd), kTimerRefresh);
@@ -273,6 +405,7 @@ void DestroyGui(PluginGui* gui) {
     UnregisterClassA(gui->class_name, static_cast<HINSTANCE>(gui->hinstance));
     gui->class_name[0] = '\0';
   }
+  DestroyGuiResources(gui);  // **S2b**：DeleteObject 背景刷/字体（stock 不删）⇒ GDI 净增 0
   gui->parent = nullptr;
   gui->created = false;
   gui->visible = false;
@@ -342,6 +475,16 @@ bool GuiCreate(const clap_plugin_t* plugin, const char* api, bool is_floating) {
 
   const DWORD gdi_before = GdiObjectCount();
 
+  // **S2b 外观资源**：暗色背景刷 + 两个字体（9pt 正文 / 8pt 小字）。create 建 3 个 GDI 对象，
+  // destroy 由 `DestroyGuiResources` 释放 ⇒ GDI 净增 0（对账见报告）。
+  gui->brush_bg = CreateSolidBrush(kColBg);
+  if (!gui->brush_bg) GuiLog("[plugin] gui: CreateSolidBrush 失败 err=%lu", GetLastError());
+  gui->font_main = MakeFont(9, &gui->font_main_stock);
+  gui->font_small = MakeFont(8, &gui->font_small_stock);
+  GuiLog("[plugin] gui: 外观资源 create  brush=%p font9=%p(stock=%d) font8=%p(stock=%d)",
+         gui->brush_bg, gui->font_main, gui->font_main_stock ? 1 : 0, gui->font_small,
+         gui->font_small_stock ? 1 : 0);
+
   std::snprintf(gui->class_name, sizeof(gui->class_name), "OuLiveGuiWnd_%lu_%u",
                 static_cast<unsigned long>(GetCurrentProcessId()), g_class_seq++);
   WNDCLASSEXA wc{};
@@ -350,50 +493,68 @@ bool GuiCreate(const clap_plugin_t* plugin, const char* api, bool is_floating) {
   wc.lpfnWndProc = GuiWndProc;
   wc.hInstance = static_cast<HINSTANCE>(gui->hinstance);
   wc.hCursor = LoadCursorA(nullptr, IDC_ARROW);
-  wc.hbrBackground = reinterpret_cast<HBRUSH>(static_cast<INT_PTR>(COLOR_BTNFACE + 1));
+  // **S2b**：**不用类背景刷** —— 背景改由 `WM_ERASEBKGND`/`WM_CTLCOLORSTATIC` 自填 `brush_bg`。
+  // 为什么（本轮实测）：类背景刷一旦挂到 `WNDCLASS`，`DeleteObject(brush)` 恒返回 0（即使已
+  // `UnregisterClass`）⇒ 句柄无法确认释放；自填刷则 `DeleteObject` 成功 ⇒ 对账干净。
+  wc.hbrBackground = nullptr;
   wc.lpszClassName = gui->class_name;
   if (!RegisterClassExA(&wc)) {
     GuiLog("[plugin] gui: **RegisterClassEx 失败** err=%lu", GetLastError());
     gui->class_name[0] = '\0';
+    DestroyGuiResources(gui);
     return false;
   }
 
   // embedded 先建 WS_POPUP 顶层窗，set_parent 再转 WS_CHILD（CLAP 的调用次序如此）。
   const DWORD style = is_floating ? (WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX)
                                   : (WS_POPUP | WS_CLIPSIBLINGS);
-  HWND hwnd = CreateWindowExA(0, gui->class_name, "OpenUtauLive - 4 knobs (S2)", style,
-                              CW_USEDEFAULT, CW_USEDEFAULT, static_cast<int>(kGuiWidth),
+  HWND hwnd = CreateWindowExA(0, gui->class_name, "OpenUtauLive", style, CW_USEDEFAULT,
+                              CW_USEDEFAULT, static_cast<int>(kGuiWidth),
                               static_cast<int>(kGuiHeight), nullptr, nullptr,
                               static_cast<HINSTANCE>(gui->hinstance), gui);
   if (!hwnd) {
     GuiLog("[plugin] gui: **CreateWindowEx 失败** err=%lu", GetLastError());
     UnregisterClassA(gui->class_name, static_cast<HINSTANCE>(gui->hinstance));
     gui->class_name[0] = '\0';
+    DestroyGuiResources(gui);
     return false;
   }
   gui->hwnd = hwnd;
 
-  // 标题（ASCII-only：CreateWindowExA 按 ANSI 代码页解释窄串，非 ASCII 会乱码）。
-  CreateStatic(hwnd, kIdTitle, "OpenUtauLive - tension / breathiness / voicing / gender", SS_LEFT);
+  // 顶部两行紧凑标题（**S2b 糙点 a**）：第一行名，第二行版本/build（小灰字）。
+  // ASCII-only：CreateWindowExA 按 ANSI 代码页解释窄串，非 ASCII 会乱码。
+  {
+    HWND h_title = CreateStatic(hwnd, kIdTitle, "OpenUtauLive", StaticStyle(false));
+    ApplyFont(h_title, gui->font_main);
+    char build[128];
+    std::snprintf(build, sizeof(build), "v0.1.0  -  build %s %s", __DATE__, __TIME__);
+    HWND h_build = CreateStatic(hwnd, kIdBuild, build, StaticStyle(false));
+    ApplyFont(h_build, gui->font_small);
+  }
 
-  // **S2 四旋钮**：系统 TRACKBAR + 静文字短名/数值。**零 GDI 对象**（系统控件用默认字体/画刷）。
+  // **S2 四旋钮**：系统 TRACKBAR + 静文字短名/数值。**S2b**：统一省略号样式 + 字号；标签形制
+  // `tension (1)`（**糙点 b**：CC 号短注、四行齐）。
   for (int i = 0; i < gui->knob_count; ++i) {
     const GuiKnob& k = gui->knobs[i];
     char name[64];
-    std::snprintf(name, sizeof(name), "%s (CC%d)", KnobName(k.param), k.cc);
-    CreateStatic(hwnd, kIdKnobNameBase + i, name, SS_LEFT);
+    std::snprintf(name, sizeof(name), "%s (%d)", KnobName(k.param), static_cast<int>(k.cc));
+    HWND h_label = CreateStatic(hwnd, kIdKnobNameBase + i, name, StaticStyle(true));
+    ApplyFont(h_label, gui->font_main);
     int pos = static_cast<int>(k.default_value * 127.0 + 0.5);
     CreateTrackbar(hwnd, kIdKnobTrackBase + i, pos);
-    CreateStatic(hwnd, kIdKnobValueBase + i, "", SS_LEFT);
+    HWND h_value = CreateStatic(hwnd, kIdKnobValueBase + i, "", StaticStyle(true));
+    ApplyFont(h_value, gui->font_main);
     SetKnobValueText(gui, i, pos);
   }
 
-  CreateStatic(hwnd, kIdMode, "", SS_LEFT);
+  HWND h_mode = CreateStatic(hwnd, kIdMode, "", StaticStyle(false));
+  ApplyFont(h_mode, gui->font_small);
   gui->controls_created = gui->knob_count > 0;
   SetModeLine(gui);
   LayoutChildren(gui);
 
   // 定时刷新自持 CC 显示（宿主手发 MIDI CC 也经 `PushCc` 进镜像 ⇒ 滑条会跟随）。
+  // **F-5**：同一 WM_TIMER 也是音频线程日志环的主线程排空点（音频线程零文件 I/O）。
   if (gui->controls_created) gui->timer_id = SetTimer(hwnd, kTimerRefresh, kRefreshMs, nullptr);
 
   gui->created = true;
@@ -590,6 +751,14 @@ void GuiRelease(PluginGui* gui) {
   }
 #else
   if (gui) gui->created = false;
+#endif
+}
+
+void GuiFlushLog(PluginGui* gui) {
+#ifdef _WIN32
+  FlushAudioLog(gui);
+#else
+  (void)gui;
 #endif
 }
 

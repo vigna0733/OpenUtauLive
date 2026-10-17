@@ -4470,3 +4470,124 @@ dotnet run --project tools\OuLive.SynthSpike -c Release --no-build -- --voiceban
 > D124/D125 等历史条目一字不动（承接 v18…v34）；**D125 的"槽位"由 D126 回填**。
 
 **命令 / 产物**：实现 `plugin/src/gui/plugin_gui.{h,cpp}`（S1→S2）+ `plugin/src/plugin.cpp`（**只增 30 行**）；离线冒烟 `artifacts/k6s2/gui_smoke.cpp` + `build-smoke.ps1` + `run-smoke.ps1`（隔离日志并在进程外断 `gui→cc`）+ `shot.ps1`；raw `artifacts/k6s2/smoke.txt` / `smoke-plugin.log` / `win-embedded-s2.png`；K 锚 `artifacts/k6s2/reg.ps1` + raw `artifacts/k6s2/k6s2-reg-*.txt`；classic 锚 `artifacts/k6s2/k6s2-classic-anchor.txt` + `k6s2-classic.wav`；文档 `docs/07` §11.2/§11.3/§11.4/§11.5（含 **偏差表 v35**）。
+
+---
+
+## V125 · K6 S2b：**外观抛光**（360×240 暗色三列 / Segoe UI / 省略号兜底）+ **F-5 音频线程零文件 I/O** —— **S2b 抛光批**
+
+**依据**：`tasks/K6-插件UI.md` **§18**（owner 外观裁决："功能可以、外观不好看——成立"，四处糙点）+ **§18 规范块（发布方裁定，定点突破）**；F-5 承 `tasks/K6-插件UI.md` §17（音频线程零文件 I/O = S3 头一条，本批一并落）。基线 HEAD **`a4b3801`**（K6 状态板：owner 外观判词落档 → S2b 派发；§18 正文在 `9665787`）。**本轮 = S2b 外观抛光批**；S3 状态显示 / S4 歌词点选 / `S1-VST3`（wrapper）**不在本轮**。
+
+### 边界（本轮红线自查）
+
+- **只改观感、零语义**：`plugin/src/gui/plugin_gui.{h,cpp}`（外观）+ `plugin/src/plugin.cpp`（**仅 F-5 日志出口搬家**）。
+- **语义红线照 S2 不变**：**P0 无锁小环**（`GuiCcEvent`/`PushCcCommand`/`DrainCc`）**零改动**；`PushCc`、`kCcMap`（CC1/11/2/4）、参数表 / 参数 ID 0..4 **零变化**；**不碰** shm 新通道 / rack / 协议 / 引擎（`engine/ shared/ kernels/` 零 diff）。
+- **F-5（本轮新增红线）**：**音频线程代码零文件 I/O** —— 音频线程所有诊断改走**无锁日志环**（`PluginGui::AudioLog`），由**主线程**（GUI `WM_TIMER` / `destroy` / 插件 `deactivate`）经 `LogLine` 落盘。
+- **`plugin/src` 之外零 diff**；**`plugin/CMakeLists.txt` 未动**（comctl32 用 `#pragma comment`；外观资源用系统 `CreateFont/CreateSolidBrush`，无新依赖）。
+- `tools/ scripts/ kernels/ docs/10/11/12` 零 diff；`tasks/` 正文只改 §17 F-5 打勾行。
+
+### 步骤 1 · 实现（文件:行）
+
+| 面 | 落点 |
+|---|---|
+| **面板 360×240 + 布局参数化** | `plugin_gui.cpp:44-45`（`kGuiWidth/Height=360/240`）；`plugin_gui.cpp:48-58`（`kMargin=10`/`kRowH=28`/`kLabelW=92`/`kValueW=56`/`kColGap=6`/`kFooterH=16`/`kStaticH=18`/`kTrackH=22`）；`plugin_gui.cpp:135-181`（`LayoutChildren`：三列固定、行块在标题与页脚间居中、极小面板压缩行高、行内共用中轴 `cy`） |
+| **三列固定布局** | 标签列 92（右对齐）`plugin_gui.cpp:173`｜滑条列填满 `plugin_gui.cpp:165-167`｜数值列 56（右对齐）`plugin_gui.cpp:168/177` |
+| **顶部两行紧凑标题（糙点 a）** | `plugin_gui.cpp:527-532`（名 `OpenUtauLive` + build 行 `v0.1.0 - build <date> <time>`）；`kIdBuild=1002`（`plugin_gui.cpp:61`） |
+| **省略号兜底（任何 STATIC）** | `plugin_gui.cpp:339-341`（`StaticStyle` = `SS_LEFT/SS_RIGHT | SS_ENDELLIPSIS | SS_NOPREFIX`）；标题/标签/数值/页脚全部经它创建（`plugin_gui.cpp:527/531/541/545/550`） |
+| **行标签形制 `tension (1)`（糙点 b）** | `plugin_gui.cpp:540`（`"%s (%d)"` → `tension (1)`/`breathiness (11)`/`voicing (2)`/`gender (4)`） |
+| **页脚单行小字（糙点 c）** | `plugin_gui.cpp:184-194`（`SetModeLine`：`mode: embedded` / `mode: floating` / `mode: embedded (waiting)`） |
+| **滑条去毛边 + 拇指端点（糙点 d）** | `plugin_gui.cpp:346-360`（`TBS_HORZ|TBS_NOTICKS` + `TBM_SETPAGESIZE=1` + `TBM_SETTHUMBLENGTH=14`；本体仍系统样式，不杠自绘） |
+| **行基线对齐（糙点 e）** | `plugin_gui.cpp:171-179`（标签/数值/滑条共用行中轴 `cy`） |
+| **字体 Segoe UI 9pt（回退 DEFAULT_GUI_FONT）** | `plugin_gui.cpp:196-216`（`MakeFont`：`CreateFontA(..., "Segoe UI")`；失败回退 stock `DEFAULT_GUI_FONT` 并标 `*_stock`）；`ApplyFont` 对标题/标签/数值/页脚统一 `WM_SETFONT`（9pt 正文 / **8pt** build 行与页脚） |
+| **暗色配色（自填刷）** | `plugin_gui.cpp:107-113`（`kColBg RGB(28,30,34)` / `kColText RGB(200,204,210)` / `kColValue RGB(120,220,255)` / `kColMuted RGB(140,144,150)` / `kColTitle`）；`plugin_gui.cpp:295-321`（`WM_ERASEBKGND` 自填 + `WM_CTLCOLORSTATIC` 分档文字色 + `TRANSPARENT` 底） |
+| **GDI 对账（create↔DeleteObject）** | `plugin_gui.cpp:480-483`（`CreateSolidBrush` + `CreateFont`×2）；`plugin_gui.cpp:364-390`（`DestroyGuiResources`：逐条 `DeleteObject` 记成败） |
+| **F-5 音频线程日志环** | `plugin_gui.h:60-67`（`kAudioLogCapacity=256`/`kAudioLogMsgLen=384`/`AudioLogRec`）、`plugin_gui.h:119-158`（环 + `AudioLog`（音频写，**零文件 I/O**）+ `DrainAudioLog`（主线程模板））、`plugin_gui.h:233`（`GuiFlushLog` 声明）；`plugin_gui.cpp:116-131`（`FlushAudioLog` 主线程落盘 + 丢弃计数）；`plugin_gui.cpp:757-763`（`GuiFlushLog` 导出） |
+| **F-5 音频线程全部 LogLine → AudioLog** | `plugin.cpp:1397/1403/1422`（CC/参数事件）、`:1456`（`gui→cc`）、`:1488`（空闲 panic）、`:1526`（缓冲不可用）、`:1558/1562/1565`（事件类型）、`:1577`（周期诊断）、`:1598`（引擎未就绪）、`:1612`（读音频失败）、`:1648/:1668`（离线导出/等待）—— **15 处**（含 `GuiFlushLog` 调用） |
+| **F-5 主线程排空点** | `plugin_gui.cpp:226-232`（GUI `WM_TIMER`）、`plugin_gui.cpp:378-380`（`DestroyGui` 前）、`plugin.cpp:1153`（`PluginDeactivate`） |
+
+### 步骤 2 · 外观抛光（§18 规范块 (1)–(5) 逐条落地）
+
+| 规范块 | 落地 | 证据 |
+|---|---|---|
+| (1) 尺寸 360×240 | ✅ `kGuiWidth/Height=360/240`；`WM_SIZE` 内**布局参数化**（未引 gui_resize 扩展；`can_resize` 仍 false） | 截图 360×240 |
+| (2) 三列固定（边距 10 / 标签 92 右 / 滑条填余 / 数值 56 右 / 行高 28 / 顶部窄标题行 + 省略号） | ✅ | 截图：四行 `label (n)` \| 滑条 \| `0.000 (n)` |
+| (3) Segoe UI 9pt（回退 DEFAULT_GUI_FONT）；标签/数值/标题/页脚统一 `WM_SETFONT` | ✅ 9pt 正文 + 8pt 小字（build 行/页脚）；`stock=0` 两字体均创建成功 | `smoke-plugin.log` `外观资源 create ... font9=…(stock=0) font8=…(stock=0)` |
+| (4) 暗色配色（背景 RGB(28,30,34) 自填刷 / 标签数值 RGB(200,204,210) / 数值 RGB(120,220,255) / 页脚灰 RGB(140,144,150) 8pt；TRACKBAR 本体系统样式） | ✅ | 截图；`WM_CTLCOLORSTATIC` 分档 |
+| (5) 去糙点 a–e | ✅ 逐一（见步骤 1 表）；**标题不再截断、标签/数值齐、mode 不溢出、暗色字体贴 FL** | **新旧截图对照**（下） |
+
+**新旧截图对照（`PrintWindow` 直抓，同一 360×240 宿主面板）**：
+
+| 版本 | 文件 | 观感 |
+|---|---|---|
+| **S2（旧）** | `artifacts/k6s2b/win-embedded-s2-old.png` | 浅灰底、系统大字；标题 `OpenUtauLive - tension / breathiness / voicing /` **被裁**；标签宽窄不一（`tension (CC1)`…）；`mode: embedded (parent 0000…)` **溢出** |
+| **S2b（新）** | `artifacts/k6s2b/win-embedded-s2b.png` | 暗底 RGB(28,30,34)；两行标题（名 + 小灰 build 行）；`tension (1)`/`breathiness (11)`/`voicing (2)`/`gender (4)` 右对齐；数值青色 `0.252 (32)`…右对齐；页脚 `mode: embedded` 单行小灰 |
+
+**DPI 自检三张**（plugin 为 DPI-unaware ⇒ Windows 按整幅位图拉伸 = GDI 缩放观感）：`artifacts/k6s2b/s2b-dpi96.png`（360×240）/ `s2b-dpi120.png`（450×300）/ `s2b-dpi144.png`（540×360）—— 文字/控件无重影、无错位。
+
+### 步骤 3 · F-5 音频线程零文件 I/O（本轮顺手落，S3 头一条）
+
+- **问题（S2 终审 ⚠）**：S2 在音频线程 `process()` 的排空回调里直接 `LogLine`（`fopen`/`fflush` 写盘）⇒ 文件 I/O 落在音频线程。
+- **处置**：新增 **`PluginGui` 内无锁 SPSC 日志环** —— 音频线程只 `vsnprintf` 到定长记录（`AudioLog`，**无 fopen/无锁/无分配**）；**主线程**在 GUI `WM_TIMER`（120 ms）/ `gui->destroy` / 插件 `deactivate` 排空后经 `LogLine` 落盘。队满丢弃并计数（**绝不影响音路**）。
+- **判据 = 音频线程代码零文件 I/O**：音频线程可达的 14 处诊断全部改 `self->gui.AudioLog(...)`；`grep LogLine plugin/src/plugin.cpp` 剩余命中**全在主线程**（init/activate/deactivate/歌词表/引擎拉起/引擎 stderr 线程）—— **音频线程代码内 `LogLine` = 0**。
+- **验证**：冒烟（隔离日志）仍见 4 条 `gui→cc ch=… value=…`（**由主线程排空落盘**，PushCc 被调证据不丢）；`PluginDeactivate` 兜底排空。
+
+### 步骤 4 · 控制通实证（对拍再跑一遍；`artifacts/k6s2b/gui_smoke.cpp`，不入库）
+
+> 结构照 S2：宿主父窗客户区 **360×240**（`AdjustWindowRect`）→ 建 4 系统 `TRACKBAR` 拨到 32/64/96/127 发 `WM_HSCROLL`（`TB_THUMBTRACK`+`TB_ENDTRACK`）→ 同一 `process()` 块先排空 UI 的 4 个 CC 再处理同值 MIDI CC → **直读共享内存事件环真实字节 memcmp**。raw `artifacts/k6s2b/smoke.txt` / `smoke-plugin.log`。
+
+| 检查 | 结果 |
+|---|---|
+| 4 个 `TRACKBAR` / 名称标签 | ✅ 4；`tension (1)` … `gender (4)`（新形制） |
+| **控制通实证（对拍四通道）** | ✅ 事件环新增 **8**（4 UI + 4 MIDI）；**CC1/11/2/4 各一值 UI 事件与手发 MIDI CC 24 字节 `memcmp` == 0（逐字节相同）** |
+| `gui→cc` 日志 | ✅ 4 条 `ch=1 value=32` / `ch=11 value=64` / `ch=2 value=96` / `ch=4 value=127`（**主线程排空落盘**） |
+| destroy 后实例存活 | ✅ `CLAP_EXT_PARAMS` 可用、`count=5`（**参数表零变化**） |
+
+### 步骤 5 · GDI / 句柄对账（S2b-b）
+
+- 仪器内 **52 次 create / 52 次 destroy**（含 **50 次开/关循环**，每次建 4 TRACKBAR + 标签 + 1 刷 + 2 字体）。
+- 循环 raw（`smoke.txt`）：**GDI before=10 after=10（delta=0）**；USER before=15 after=14（delta=−1）。
+- **CreateFont/DeleteObject 对账**：每次 destroy **`DeleteObject 成功 3 / 失败 0`**（1 刷 + 2 字体全释放）；`外观资源 create ... font9/font8 stock=0`（Segoe UI 创建成功，未回退）。
+- **一处机制改正（本轮实测）**：**不再把 `brush_bg` 挂到 `WNDCLASS.hbrBackground`** —— 实测类背景刷一旦挂上，`DeleteObject(brush)` 恒返回 0（即使已 `UnregisterClass`）⇒ 句柄无法确认释放。改由 `WM_ERASEBKGND`/`WM_CTLCOLORSTATIC` **自填刷**（正是 §18 规范块 (4) 的要求），`DeleteObject` 即成功。
+- `before=10 vs S2 的 9` 说明：`GetGuiResources(GR_GDIOBJECTS)` 对"建后即删"的刷/字体存在**约 1 的欠报**（独立微探针证据：单循环 CreateSolidBrush+CreateFont×2 后 3 次 `DeleteObject` 全成功，计数恒为 1 不增长，`Sleep(500)` 亦不回 0）⇒ **非泄漏**；判据 = **50 循环 delta=0** + **逐次 `DeleteObject` 全成功**。
+
+### 步骤 6 · K 锚零 diff 全量重跑（照 S2 清单逐一项不缺）
+
+> 脚本 `artifacts/k6s2b/reg.ps1`（逐字镜像 `artifacts/k6s2/reg.ps1`，输出改标签 `k6s2b`）；raw `artifacts/k6s2b/k6s2b-reg-*.txt`。判定 = 与 S1/S2 raw **逐字节/逐位**对照（差异仅脚本路径、`git=<HEAD>`、引擎侧计时/pid/端口/trace 等既有非确定项）。
+
+| 锚 | 结果 | 证据（raw） |
+|---|---|---|
+| ABI 25/25 | ✅ `ABI 校验通过：25 项全部一致`（与 S1 raw **IDENTICAL，0 行差**） | `k6s2b-reg-abi.txt` |
+| 跨语言端到端 | ✅ `跨语言端到端验证通过`；`欠载块 0` / `underrun_count 0` | `k6s2b-reg-crosslang.txt` |
+| selftest 双态 | ✅ classic / new 均 `== 自检通过 ==`、`欠载块 0` | `k6s2b-reg-selftest-{classic,new}.txt` |
+| k3b 8/8 | ✅ `全部场景逐位相等（8/8）` | `k6s2b-reg-k3b.txt` |
+| k3 驱动 | ✅ `b2159cc8…` 顺序分窗逐位、`7f375629…` 回跳逐位 | `k6s2b-reg-driver.txt` |
+| k4a 两源 | ✅ 全锚逐位（`b2159cc8…/1de29ce4…/17e20a08…/aa95c843…/5c62fc07…/ef95fffb…`） | `k6s2b-reg-k4a-{synth,real}.txt` |
+| convert-stereo 两态 | ✅ classic `1672dfed…` / new `e9ff050f…` | `k6s2b-reg-conv-{classic,new}.txt` |
+| assert-equal / assert-reset | ✅ `→ 逐位相等 ✓` | `k6s2b-reg-aeq.txt` / `k6s2b-reg-areset.txt` |
+| classic 锚 `ecd3baee…301b` | ✅ **MATCH=True**（data sha256 `ecd3baee…301b`；whole-file `2c0269e5…` == S1/S2） | `k6s2b-classic.wav` |
+| clap_check | ✅ `CLAP 壳通过` | `k6s2b-reg-clap.txt` |
+| 引擎 legacy/new-format 载入 capture | ✅ 12 例均落盘 | `k6s2b-reg-capture.txt` |
+
+⇒ **外观抛光 + F-5 日志搬家未改变任何声音产物**（abi raw 仍 IDENTICAL S1；引擎/协议/shm 零改动）。
+
+### 构建指纹（**机本标识**）
+
+| 文件 | 大小 | sha256 | 备注 |
+|---|---|---|---|
+| `plugin/build/Release/ou_live_clap.clap` | **154 112 B** | `02F27C37C1C5252B40E8052A97D65FC625BF0168AC5D6E4B474011FDF081479E` | S2b 新构建（S2 基线 `1DDF0C4C…` / 150 528 B；S1 `4AE4E5D5…` / 145 920 B） |
+| `plugin/build/Release/ou_live_clap_check.exe` | 38 400 B | `FDD15A07…` | 随源码重建（与 S1 同源） |
+| `artifacts/fl-deploy/ou_live_clap.clap` | 154 112 B | 同上 | 部署 stage 已刷（机本，不入 git） |
+| `OuLive.Engine*.{exe,dll}` 等 .NET 件 | 不变 | — | **本轮未重编引擎/tools** |
+
+> **MSVC PE 非重建可复现（D113 场）**：上表 sha 为**本机标识**；回归判定一律以 **K 锚 sha / 互相对照**为准。
+
+### B5 ✓（只加）：偏差表 v35 → **v36**（D128–D129）
+
+**D128** **S2b 外观抛光 + F-5 音频线程零文件 I/O 落定**：① **面板 360×240**（`WM_SIZE` 内布局参数化，未引 gui_resize）、**三列固定**（边距 10 / 标签 92 右对齐 / 滑条填余 / 数值 56 右对齐 / 行高 28 / 顶部两行紧凑标题）；② **字体** `Segoe UI` 9pt（正文）+ 8pt（build 行/页脚），`CreateFont` 失败回退 stock `DEFAULT_GUI_FONT`，标签/数值/标题/页脚统一 `WM_SETFONT`；③ **暗色配色**（背景 `RGB(28,30,34)` 经 `WM_ERASEBKGND`/`WM_CTLCOLORSTATIC` **自填刷**；标签/数值 `RGB(200,204,210)`、数值 `RGB(120,220,255)`、页脚 `RGB(140,144,150)`；TRACKBAR 本体系统样式不杠自绘）；④ **去糙点**：任何 STATIC 加 `SS_ENDELLIPSIS`（终不再截半字）、行标签统一 `tension (1)` 形制、页脚缩为单行小字、滑条 `TBS_NOTICKS`+`TBM_SETPAGESIZE=1`+`TBM_SETTHUMBLENGTH=14`、行内共用中轴对齐；⑤ **F-5**：音频线程诊断改走**无锁日志环**（`PluginGui::AudioLog`），主线程（GUI `WM_TIMER`/`destroy`/`deactivate`）排空落盘 ⇒ **音频线程代码零文件 I/O**（判据达成）；⑥ **机制改正**：不再把背景刷挂 `WNDCLASS.hbrBackground`（类刷 `DeleteObject` 恒失败）⇒ 改自填刷，`DeleteObject` 逐次成功（52 循环 `成功 3/失败 0`）。**语义零变化**：P0 小环/`PushCc`/`kCcMap`/参数 ID 0..4 未动；K 锚全绿、abi raw IDENTICAL S1、对拍四通道 memcmp 全同、GDI 50 循环 delta=0。
+
+**D129** **省略号 / 字体 / 配色三规范归档（S2b 外观基线）**：① **省略号兜底规范**——所有 `STATIC`（标题/标签/数值/页脚）一律 `SS_ENDELLIPSIS | SS_NOPREFIX`（配合 `SS_LEFT/SS_RIGHT`），任何文本都不会再截半字；② **字体规范**——正文 `Segoe UI` 9pt（`-MulDiv(9,96,72)`）、小字 8pt；失败回退 `DEFAULT_GUI_FONT`（stock 不删）；③ **配色规范**——暗面板基色 `RGB(28,30,34)`、正文 `RGB(200,204,210)`、数值突出 `RGB(120,220,255)`、页脚灰 `RGB(140,144,150)`、标题 `RGB(228,231,236)`。后续 S3/S4 新增控件沿用三规范（`plugin_gui.cpp` 顶部常量）。
+
+**披露（F-1）**：K 锚脚本的 `clap_check` 会加载插件 ⇒ 插件 `LogLine` 追加写用户现场日志（**继承自 S1/S2 `reg.ps1`**，追加不覆盖；本轮**首次**运行亦如此，未删/未截断用户数据）。**处置**：`reg.ps1` 的 clap 检查改为**父进程**设 `OULIVE_LOG_PATH=artifacts/k6s2b/clap-check-plugin.log` 后再启动 ⇒ 后续复核零触碰用户日志（重跑验证 mtime 不变）；`k6s2b-reg-clap.txt` 为隔离后重跑 raw。
+
+> D124/D125/D126/D127 等历史条目一字不动（承接 v18…v35）。
+
+**命令 / 产物**：实现 `plugin/src/gui/plugin_gui.{h,cpp}`（S1→S2→S2b）+ `plugin/src/plugin.cpp`（**F-5 日志搬家**）；离线冒烟 `artifacts/k6s2b/gui_smoke.cpp` + `build-smoke.ps1` + `run-smoke.ps1` + `shot.ps1`；raw `artifacts/k6s2b/smoke.txt` / `smoke-plugin.log`；截图 `win-embedded-s2b.png`（新）/ `win-embedded-s2-old.png`（旧）/ `s2b-dpi{96,120,144}.png`；K 锚 `artifacts/k6s2b/reg.ps1` + raw `artifacts/k6s2b/k6s2b-reg-*.txt` + `k6s2b-classic.wav`；文档 `docs/07` §11.4（外观段）+ §11.5（owner 步骤）+ 本 V125（含 **偏差表 v36**）。

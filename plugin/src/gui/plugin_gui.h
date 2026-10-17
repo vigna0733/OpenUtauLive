@@ -15,7 +15,9 @@
 #pragma once
 
 #include <atomic>
+#include <cstdarg>
 #include <cstdint>
+#include <cstdio>
 
 #include <clap/clap.h>
 
@@ -46,6 +48,22 @@ struct GuiKnob {
 };
 constexpr int kGuiKnobCount = 4;  // MVP 四旋钮（Q2；歌词点选排 S4）
 
+// ---------------------------------------------------------------------------
+// **S2b / F-5：音频线程日志环** —— 音频线程**零文件 I/O**的出口。
+//
+// 问题（S2 终审 ⚠）：S2 在音频线程 `process()` 的排空回调里直接 `LogLine`（写盘）——
+// 文件 I/O 落在音频线程上。本环把音频线程的诊断**只**写成定长记录（无锁、无分配、无系统
+// 调用），由**主线程**（GUI `WM_TIMER` / `gui->destroy` / 插件 `deactivate`）排空后经
+// `LogLine` 落盘。生产者 = 音频线程；消费者 = 宿主 main-thread（SPSC）。
+// 判据：**音频线程代码内零文件 I/O**（`AudioLog` 只做 `vsnprintf` 到栈/环，不 fopen）。
+// 队满丢弃并计数（**绝不影响音路**，纯诊断；主线程排空时把丢弃数一并落盘）。
+// ---------------------------------------------------------------------------
+constexpr uint32_t kAudioLogCapacity = 256;  // 必须是 2 的幂
+constexpr uint32_t kAudioLogMsgLen = 384;    // 单条上限（超长截断，NUL 结尾）
+struct AudioLogRec {
+  char msg[kAudioLogMsgLen] = {};
+};
+
 struct PluginGui {
   PluginGui() {
     // `last_cc` 用 -1 作"从未收到过"哨兵（float 的 0.0 位模式也是 0，不能当哨兵）。
@@ -70,6 +88,16 @@ struct PluginGui {
   uint32_t width = 0;
   uint32_t height = 0;
 
+  // ---- S2b：外观资源（GDI 句柄；**只有 UI 线程**读写；destroy 时 DeleteObject）----
+  // 背景刷 + 两个字体（9pt 正文 / 8pt 小字）。`*_stock=true` = CreateFont 失败后回退到
+  // 系统 `DEFAULT_GUI_FONT`（**stock 对象不得 DeleteObject**）。对账：create 建 3 个 GDI 对象，
+  // destroy 释放 3 个 ⇒ 50 循环净增 0。
+  void* brush_bg = nullptr;      // HBRUSH：暗色背景 RGB(28,30,34)
+  void* font_main = nullptr;     // HFONT：Segoe UI 9pt（标签/数值/标题）
+  void* font_small = nullptr;    // HFONT：Segoe UI 8pt（build 行/页脚）
+  bool font_main_stock = false;
+  bool font_small_stock = false;
+
   // ---- S2：四旋钮（控件状态；只有 UI 线程读写，`dragging` 除外见下）----
   GuiKnob knobs[kGuiKnobCount] = {};
   int knob_count = 0;
@@ -87,6 +115,47 @@ struct PluginGui {
   std::atomic<uint64_t> cc_drained{0};  // 音频侧累计（验收诊断）
   std::atomic<uint64_t> cc_dropped{0};  // 队满丢弃（**不影响音路**，仅诊断）
   std::atomic<int32_t> last_cc[128];    // 最近自持 CC 原始值 0..127；-1 = 未收到过
+
+  // ---- S2b / F-5：音频线程日志环（音频写、主线程读；零文件 I/O）----
+  AudioLogRec audio_log[kAudioLogCapacity] = {};
+  std::atomic<uint32_t> audio_log_write{0};    // 音频线程生产位
+  std::atomic<uint32_t> audio_log_read{0};     // 主线程消费位
+  std::atomic<uint64_t> audio_log_posted{0};   // 累计入环（诊断）
+  std::atomic<uint64_t> audio_log_dropped{0};  // 队满丢弃（**不影响音路**，仅诊断）
+  uint64_t audio_log_flushed = 0;              // 主线程私有：累计已落盘条数
+
+  /// **音频线程**日志出口（**零文件 I/O**、无锁、无分配）：把一行格式化文本写进定长环。
+  /// 队满丢弃并计数。**绝不允许**在此函数里 fopen/fwrite/LogLine。
+  void AudioLog(const char* fmt, ...) {
+    const uint32_t w = audio_log_write.load(std::memory_order_relaxed);
+    const uint32_t r = audio_log_read.load(std::memory_order_acquire);
+    if (w - r >= kAudioLogCapacity) {
+      audio_log_dropped.fetch_add(1, std::memory_order_relaxed);
+      return;
+    }
+    AudioLogRec& rec = audio_log[w & (kAudioLogCapacity - 1)];
+    va_list args;
+    va_start(args, fmt);
+    std::vsnprintf(rec.msg, kAudioLogMsgLen, fmt, args);
+    va_end(args);
+    audio_log_write.store(w + 1, std::memory_order_release);
+    audio_log_posted.fetch_add(1, std::memory_order_relaxed);
+  }
+
+  /// **主线程**排空（**单消费者**）：对每条文本回调 `fn(msg)`；返回本次排空条数。
+  template <typename Fn>
+  uint32_t DrainAudioLog(Fn&& fn) {
+    uint32_t r = audio_log_read.load(std::memory_order_relaxed);
+    const uint32_t w = audio_log_write.load(std::memory_order_acquire);
+    uint32_t n = 0;
+    while (r != w) {
+      fn(audio_log[r & (kAudioLogCapacity - 1)].msg);
+      ++r;
+      ++n;
+    }
+    if (n != 0) audio_log_read.store(r, std::memory_order_release);
+    return n;
+  }
 
   /// UI（main-thread）入队一个 CC。队满丢弃并计数（**绝不阻塞 UI、绝不分配**）。
   bool PushCcCommand(int32_t cc, float value) {
@@ -158,5 +227,9 @@ const clap_plugin_gui_t* GuiExtensionTable();
 
 // 幂等清理（宿主漏调 `gui->destroy` 时的兜底；`plugin.cpp::PluginDestroy` 调一次）。
 void GuiRelease(PluginGui* gui);
+
+// **S2b / F-5**：主线程排空音频线程日志环（`AudioLog` 的消费者），经 `LogLine` 落盘。
+// 调用点 = GUI `WM_TIMER` / `gui->destroy` / 插件 `deactivate`（全是主线程）。
+void GuiFlushLog(PluginGui* gui);
 
 }  // namespace oulive
