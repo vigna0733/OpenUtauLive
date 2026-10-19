@@ -286,3 +286,5 @@
 - **V130 归 S6 补**（S5 诊断+仪器全轮数字）；V131=S6。
 
 **S6 批 = word-mode 注册表 + once 语义 + (vi) 日志修复 + V130/V131**（引擎 TableLoader/EngineHost + 插件 [bind] 容忍未名段 + parity 加 word-mode 例 + K 锚全套 + k6s5:H 复跑证 once）。
+
+| F-12 | 终审落地五条：①D139 语义精化（once 化含 legacy 多音 CC 路径——owner 已裁定明示）②双端 word-mode 证据指向（k5b1b-s6-wordmode-*.log + instrument）③T-quiet 取词行限流来源补注 ④V130（基线 1636f29）/V131（基线 9ba3fa3 对齐）注明 ⑤构造期直接 stderr 的理由（队列未起/失败保真）+ 丢弃无计数（计器属仪器项暂缓）落 D140 | 关（全部文档级）|

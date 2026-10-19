@@ -4826,6 +4826,7 @@ idle  : engine: idle | lyrics: 3 | CC 1/11/2/4 | xruns: 0   （停止供块 2.4 
 **D134** **状态刷新数据流（原子读 / 自持单源）**：音频线程只写既有 relaxed 原子计数〔终审①勘误：计数 relaxed、心跳读 **acquire**（`OU_LIVE_LOAD`）——"全 relaxed"表述不实，特此收紧〕；GUI `WM_TIMER`（120 ms）经 `PluginGuiStatus` **只读**这些值（+ shm header 心跳的 `OU_LIVE_LOAD` acquire 原子读）⇒ 纯算术 + `SetDlgItemTextA`。状态路径**零文件 I/O / 零锁 / 零阻塞等待 / 零分配**；不新增定时器；音频线程源码本批零改动。与音频线程共享的计数按 `AudioLog` 同族纪律（relaxed，仅显示，不建立音路次序）。
 
 > D124–D132 等历史条目一字不动（承接 v18…v37）。
+〔终审③补注〕V131 双端 word-mode 证据：`artifacts/k5b1b-s6-wordmode-{seq,select,unknown}.log` 三份（插件端）+ instrument 引擎行（引擎端）；T-quiet 的 `取词 来源=选择(once)` 行出现——其 CC 首击日志行因限流未显示（事件本身已发生、落点 §矩阵为证）。
 
 **命令 / 产物**：实现 `plugin/src/gui/plugin_gui.{h,cpp}` + `plugin/src/plugin.cpp`；离线仪器
 `artifacts/k6s3/gui_smoke.cpp` + `build-smoke.ps1` + `run-smoke.ps1` + `shot.ps1`；raw `artifacts/k6s3/smoke.txt` / `smoke-default.log` / `smoke-bind.log` /
@@ -5190,8 +5191,8 @@ tools\OuLive.SynthSpike\bin\Release\net10.0\OuLive.SynthSpike.exe --k6s5real --v
 
 ### 7. 偏差表 v40 → **v41**（D139–D140）
 
-**D139** **`word-mode` 注册表 + 选择源 once 定案**：`[bind] word-mode = sequence（缺省）| select`；sequence = 顺位逐字消耗 + CC/点选/`[bind] note` **生效一次**（消费后 `_lyricSelect = -1`，顺位指针 = 选中 + 1，兑现 K5-B2 公文）；select = 粘滞 hold（旧行为显式化）。`select-mode=once` 在 select 下可用；sequence 下忽略。非法值按 sequence（不猜）。旧输入的音符内容/时序不变；**CC 选择的生命周期**按 owner §30 裁定改变（D-S5-2），文件显式写 `word-mode=select` 可保留旧 hold。
-**D140** **(vi) 渲染线程日志修复**：引擎 stderr 改为进程级有界异步队列（`ou-live-log`），渲染线程不再做 stderr I/O；CC 选择日志与 legato/trace 同族排空。S6 T 场景 T-seq/T-quiet 落点 44896/44896、样本 diff 0；S5 raw T-q 的 44384 vs 44896 不再复现。**S6 复跑同时登记**：未加确定性门时，无 CC 的重复 run 也会 44896/44384 跳变 ⇒ 512 样本首先是调度抖动，日志是叠加风险；确定性门仅属仪器，不入引擎行为。
+**D139** **`word-mode` 注册表 + 选择源 once 定案**：`[bind] word-mode = sequence（缺省）| select`；sequence = 顺位逐字消耗 + CC/点选/`[bind] note` **生效一次**（消费后 `_lyricSelect = -1`，顺位指针 = 选中 + 1，兑现 K5-B2 公文）；select = 粘滞 hold（旧行为显式化）。`select-mode=once` 在 select 下可用；sequence 下忽略。非法值按 sequence（不猜）。旧输入的音符内容/时序不变〔终审①精化：音符内容与时序不变；**CC/点选生命周期按 D-S5-2 改变——含无 [bind] 旧表与 legacy 路径（多音 CC 选择亦 once 化）；文件显式写 `word-mode=select` 可保留旧 hold〕**。
+**D140** **(vi) 渲染线程日志修复**：引擎 stderr 改为进程级有界异步队列（`ou-live-log`），渲染线程不再做 stderr I/O；CC 选择日志与 legato/trace 同族排空。S6 T 场景 T-seq/T-quiet 落点 44896/44896、样本 diff 0；S5 raw T-q 的 44384 vs 44896 不再复现。**S6 复跑同时登记**：未加确定性门时，无 CC 的重复 run 也会 44896/44384 跳变 ⇒ 512 样本首先是调度抖动，日志是叠加风险；确定性门仅属仪器，不入引擎行为。〔终审②补注：`Console.SetError(QueueErrorWriter)` 自 `Start()` 起生效——构造期（`Start()` 之前）的直接 `Console.Error` 不走队列，属设计取舍（构造失败时队列可能未起，直接 stderr 保真）；队列满丢弃**无计数**（若要计 entries_dropped 属 V 号补仪器项，暂缓）；排空仅 Crash 路径 Flush ≤500ms + Dispose CompleteAdding/Join〕
 
 > D124–D138 历史条目一字不动（承接 v18…v40）。
 
