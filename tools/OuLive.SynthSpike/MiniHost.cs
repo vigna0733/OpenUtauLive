@@ -47,6 +47,9 @@ internal static class MiniHost {
         public int NotesStartedLog, LegatoChainsLog, LegatoSkipsLog;
         public string Sha = "";
         public double WallMs;
+        /// <summary>**K6 S7**：本 run 实际推进事件环的事件（Type/A/SampleTime/块起点）。
+        /// 只用于诊断仪器反推 `ev.SampleTime`（引擎 `CreateVoice` 日志不含它）。</summary>
+        public readonly List<(int Type, int A, long SampleTime, long Pos)> PushedEvents = new();
     }
 
     /// <summary>引擎可执行文件（与 soak.ps1 同路径约定）。</summary>
@@ -299,6 +302,7 @@ internal static class MiniHost {
                         Type = e.Type, A = e.A, B = e.B, Value = e.V,
                         SampleTime = at,
                     });
+                    result.PushedEvents.Add((e.Type, e.A, at, pos));
                 }
                 if (paced) {
                     double targetMs = pos * 1000.0 / rate;
