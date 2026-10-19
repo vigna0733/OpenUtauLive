@@ -15,7 +15,7 @@
 | K3b | [`K3b-实时连音.md`](K3b-实时连音.md) | ✅ **已通过（关闭）**：T12-160 定案（commit `8bb336e`）+ K3bp-2 修复" A#5→G#5 衔接爆音"（commit `afe94a3`，D100 清音帧守卫）；fl-deploy 已刷至修复版 | K4 |
 | K4a | [`K4a-四参数映射.md`](K4a-四参数映射.md) | 🔄 **N6 收口中**：三旋钮（气声/浊音/性别）可听 ✅；**tension 不可闻** → 增益重校准轮（1.5×→3.0×全幅，中性恒等锚不动）后 fresh AB 一对（`k4a-ab-tension3x-*`）供你重听一次 | K3b |
 | K5 | [`K5-歌词与音素接口.md`](K5-歌词与音素接口.md) | ✅ **已通过（关闭）**——六 commit：B1 `7be8cd0` / B1b `580ebec` / B2 `88b2cfc` / B3 `ce8186b` / B4 `3f0c2ad` / B4b `0b22fb7` + 落板 `be8096e`。歌词表新格式+端到端冷载入+CC71 下标选择器+Note 选择器（select-and-sing/冲突校验）+编辑套件三件套；B4b 打回-修正-复审闭环留档（D121教训：验收声明必须可指 raw）。部署=fl-deploy 刷新版。遗留池：K3b-2 / K5b-1 热载入 / K5b-2 边缘竞态 / 可选 soak | K4a |
-| K6 | [`K6-插件UI.md`](K6-插件UI.md) | 🔄 **S1c 入库（commit `d5b64ac`：VST3 thin 尖峰、MIT 双证据、TUID 钉死、装卸 80 轮零泄漏）→ 终审中（K6 全线收官审）** → 终审过后：owner 真机四查（REAPER 双态/Ableton/点选/FL Link）→ K6 整跑终裁 | K5 |
+| K6 | [`K6-插件UI.md`](K6-插件UI.md) | ⏸ **主链已关单；S5 诊断轮派发中**（owner 报告①点选音头裁剪感=缺陷定案 + ②选词模式注册表需求 sequence/select 先行）；诊断出修法后 owner 裁定再开修复批 | K5 |
 
 | K4 | [`K4-默认切换与真机验证.md`](K4-默认切换与真机验证.md) | ✅ **已通过（关闭）**：R11 三门 ✓ → 阶段 B 微轮：缺省=new（未设即 new）；回退=`OULIVE_SYNTHK=classic`（逐位锚）；未知值防呆；R1-c/R2-new/①②③ 矩阵全绿；**双态部署包已刷至 K4 版本，等你复制进 CLAP 目录生效**；commit `bc63f4e` | K3 |
 ## 派发流程（一句话版）
