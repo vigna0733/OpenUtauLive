@@ -105,6 +105,15 @@ public sealed class EngineHost : IDisposable {
     long _commitFrontier;    // 提交线程写；渲染线程只读（判断音符是否该收尾）
     volatile bool _firstChunkPending;
 
+    // **K6 S8 / γ（D141/D142）：首块前沿钳制** -------------------------------------------------
+    /// <summary>正在 V85 起音助推（首块还没写完）的新 voice 起点集合；**提交前沿不得越过其中任何一个**。
+    /// 通常 0 项或 1 项（渲染线程快路径）；慢路径准备线程与渲染线程各有一项时最多 2 项。
+    /// 受 <see cref="_frontierGate"/> 保护。</summary>
+    readonly List<long> _pendingVoiceStarts = new(4);
+    /// <summary>`_pendingVoiceStarts` 的登记/注销与 <see cref="_commitFrontier"/> 推进的配对锁
+    /// （CreateVoice 登记、CommitStep 钳制）。不参与任何其他锁的嵌套 ⇒ 无锁序问题。</summary>
+    readonly object _frontierGate = new();
+
     // M1 惰性预分析：分析未命中的 note_on 排队给准备线程，渲染线程不阻塞
     readonly Queue<NoteRequest> _prepareQueue = new();
     readonly object _prepareLock = new();
@@ -1205,8 +1214,15 @@ public sealed class EngineHost : IDisposable {
     /// 用各 voice 的进度最小值来判定，新音符天然把前沿"拉回来"，立刻获得渲染。
     /// </summary>
     long FinalFrontier() {
+        // **K6 S8 / γ**：新 voice 在 V85 首块渲染完成前还没进 `_voices`；这里把它的起点也计入最小值，
+        // 否则提交线程看不到它、可能把首块还没写的那段提交成 0（S7 首块丢失段）。
+        // 无 pending 时（常态）这一项 = MaxValue ⇒ 与改动前逐位等价；**K5b-2 空闲钉住（无 voice ⇒ MaxValue）语义不变**。
+        long min;
+        lock (_frontierGate) {
+            min = long.MaxValue;
+            foreach (long pending in _pendingVoiceStarts) if (pending < min) min = pending;
+        }
         lock (_voicesLock) {
-            long min = long.MaxValue;
             foreach (var voice in _voices) {
                 // **防御**：已渲染完、且音频已全部提交的音符不该再限制前沿。
                 // 正常路径上 ReclaimFinishedVoices() 会移除它们；万一有残留，
@@ -1330,9 +1346,22 @@ public sealed class EngineHost : IDisposable {
             }
         }
 
-        _shm.WriteAudio(start, _commitMix.AsSpan(0, count * 2));
-        _shm.CommitAudio(start + count);
-        _commitFrontier = start + count;
+        lock (_frontierGate) {
+            // **K6 S8 / γ**：提交前沿不得已越过"首块还没写完"的新 voice 起点。
+            // 这一步堵住 `CommitAvailable` 先算 target、pending 随后才登记的窄窗：
+            // 混音已经按原 `count` 算好，这里只截断**写入/推进**的样本数 ⇒
+            // 已提交样本逐位不变，只把原本会被 0 越过的那段改成"等待"。
+            long pending = long.MaxValue;
+            foreach (long pendingStart in _pendingVoiceStarts) if (pendingStart < pending) pending = pendingStart;
+            if (pending < start + count) {
+                long allowed = pending - start;
+                if (allowed <= 0) return;          // 前沿已到钉住点 ⇒ 本次不提交（下一次 CommitAvailable 会因 target <= commit 退出）
+                count = (int)allowed;
+            }
+            _shm.WriteAudio(start, _commitMix.AsSpan(0, count * 2));
+            _shm.CommitAudio(start + count);
+            _commitFrontier = start + count;
+        }
 
         ReclaimFinishedVoices();   // 提交后立刻回收（与 CommitAvailable 里同一份逻辑）
     }
@@ -1989,104 +2018,119 @@ public sealed class EngineHost : IDisposable {
             LoopFadeFrames = _loopFadeFrames,      // V92：OULIVE_LOOP_FADE_MS（默认 3 帧 = 30 ms ✓）
         };
         // 落点只受**提交前沿**限制：更早的位置已经发给插件，改不了。
-        long startSample = Math.Max(ev.SampleTime, _commitFrontier);
-        var renderer = new NoteRenderer(analyzed, _config, spec);
-        // **K3b 接续**（只在 new 态、渲染线程快路径、且过了触发资格门时挂接）。
-        if (allowContinuation && _legatoEnabled && _synthKernel.Enabled) {
-            if (!TryAttachContinuation(ev, entry, renderer, startSample, out string why)) {
-                Interlocked.Increment(ref _legatoSkips);
-                if ((Interlocked.Read(ref _legatoSkips) <= 8) ||
-                    Environment.GetEnvironmentVariable("OULIVE_LEGATO_LOG") == "1") {
-                    Console.Error.WriteLine($"[engine][legato] 退化(tone={ev.A})：{why} ⇒ 断奏（现行行为）");
-                }
-            }
+        //
+        // **K6 S8 / γ（D142）**：算出落点后**立刻**登记"新 voice 起点"，再开始任何可能耗时的构造/渲染。
+        // V85 起音助推（首块 ~30 ms）完成、voice 加入 `_voices` 之前，提交前沿都不得越过这个起点——
+        // 否则提交线程会把首块还没写的那段提交成 0（S7 定案的首块丢失段 ≡ 吃辅音）。
+        // 登记与 `_commitFrontier` 的推进在 `_frontierGate` 里配对（见 CommitStep）。
+        long startSample;
+        lock (_frontierGate) {
+            startSample = Math.Max(ev.SampleTime, _commitFrontier);
+            _pendingVoiceStarts.Add(startSample);
         }
-        var staging = RentStaging();
-        var stream = _synthKernel.CreateStream(renderer);
-        _synthKernel.AttachStaging(renderer, new RingStaging(staging));
-        Console.Error.WriteLine($"[trace] {Environment.TickCount64} CreateVoice tone={ev.A} " +
-                                $"startSample={startSample} commit={_commitFrontier} playhead={_shm.Playhead}");
-        var voice = new Voice {
-            Tone = ev.A,
-            Channel = ev.B,
-            StartSample = startSample,
-            StopSample = startSample + (long)renderer.Frames * _config.HopSize,
-            LastSample = startSample,
-            Stream = stream,
-            Staging = staging,
-            Sink = null!,
-            // K3b：标称 f0 只在 new 态需要（接续源登记）；classic 路径不做任何额外计算。
-            NominalF0 = _synthKernel.Enabled ? renderer.NominalF0OfNote() : 0.0,
-            Oto = new OtoTransFields(entry.OverlapMs, entry.ConsonantMs, entry.CutoffMs),
-        };
-        voice.Sink = (pos, span) => {
-            long absolute = voice.StartSample + pos;
-            voice.Staging.Set(absolute, span);
-            long end2 = absolute + span.Length;
-            if (end2 > voice.LastSample) voice.LastSample = end2;
-            Interlocked.Add(ref _renderedFrames, span.Length);
-        };
-        // **V85：起跑助推 —— 在把 voice 加入 `_voices` 之前，先把它第一块渲染出来** ✓✓
-        //
-        // 为什么：`FinalFrontier()` 取**所有 voice 的 `LastSample` 最小值** ✓，
-        // 而新 voice 的 `LastSample == StartSample == 提交前沿` ✗ ⇒ 它把提交前沿**钉在原地** ✗，
-        // 直到渲染循环下一次轮到它（≈9 ms）。用户"歌词表快速连续触发"时新 voice 不断出现
-        // ⇒ 提交前沿**持续被钉住** ⇒ 宿主读不到数据 ⇒ 真机 13.8% 欠载 ✗（日志：`写头 = pos + 31`）。
-        //
-        // **必须放在 `_voices.Add` 之前** ✗：此时只有本线程能碰到这个 voice ✓，
-        // 渲染循环不可能并发渲染它（放在加入之后会产生数据竞争 ✗）。
         try {
-            RenderVoiceChunk(voice, _firstChunkFrames);
-        } catch (Exception e) {
-            Console.Error.WriteLine($"[engine] 起音助推渲染失败（tone={ev.A}，不影响后续）：{e.Message}");
-        }
-        lock (_voicesLock) {
-            // **V71：补上"先于 voice 到达的 note_off"**（慢路径 bug）——
-            // 若不补，这个音会一直唱到 20 s 上限（真机现象：松开不停 ✗）。
-            // 释放时刻通常早于 voice 的起音（`startSample` 已被夹到提交前沿）⇒ `StopSample` 会小于
-            // `startSample` ⇒ 这个音**不发声**。这是正确的语义（键已经松开了）。
-            if (_pendingNoteOffs.TryGetValue(ev.A, out var pending) && pending.Count > 0) {
-                long offTime = pending.Dequeue();
-                voice.EndSample = offTime;
-                voice.StopSample = Math.Min(voice.StopSample, offTime + _releaseSamples);
-                Console.Error.WriteLine($"[engine] 起音时发现早已松开（tone={ev.A}）：" +
-                                        $"note_off t={offTime}，起音 t={startSample} ⇒ " +
-                                        (voice.StopSample <= startSample ? "该音不发声" : "按松开时刻截断"));
-            }
-            // **V79 已撤销（V80）**：那条"同音高重触发 ⇒ 释放旧发声"的判据是**猜**的 ✗ ——
-            // 宿主也可能**故意**让两个同音高音符重叠（合法的复音 ✓），砍掉旧音就会破坏正常演奏 ✓。
-            // 实测：该判据在真机上**一次都没触发**（0 行），而它带来的风险是实打实的 ⇒ 撤掉 ✓。
-            // **复音上限 + 偷声**：漏掉一个 note_off（DAW 抖动、panic、或宿主只发 note-on）
-            // 就会让声音只增不减，直到渲染被压死、整段音频变成大片静音（真机与自测都踩到过：
-            // 峰值涨到单音的 3 倍、静音比例 74%）。这里到上限就偷掉最老的一路，给它一个短释放。
-            if (_voices.Count >= MaxVoices) {
-                Voice? oldest = null;
-                foreach (var v in _voices) {
-                    if (oldest == null || v.StartSample < oldest.StartSample) oldest = v;
-                }
-                if (oldest != null) {
-                    oldest.EndSample = startSample;
-                    oldest.StopSample = Math.Min(oldest.StopSample, startSample + _releaseSamples / 2);
-                    // **K3b**：被偷声的 voice 不能作为接续源（任务书 §3 规则 1）。
-                    oldest.NoContinuation = true;
-                    Interlocked.Increment(ref _voiceSteals);
+            var renderer = new NoteRenderer(analyzed, _config, spec);
+            // **K3b 接续**（只在 new 态、渲染线程快路径、且过了触发资格门时挂接）。
+            if (allowContinuation && _legatoEnabled && _synthKernel.Enabled) {
+                if (!TryAttachContinuation(ev, entry, renderer, startSample, out string why)) {
+                    Interlocked.Increment(ref _legatoSkips);
+                    if ((Interlocked.Read(ref _legatoSkips) <= 8) ||
+                        Environment.GetEnvironmentVariable("OULIVE_LEGATO_LOG") == "1") {
+                        Console.Error.WriteLine($"[engine][legato] 退化(tone={ev.A})：{why} ⇒ 断奏（现行行为）");
+                    }
                 }
             }
-            _voices.Add(voice);
-            // **V81：建好之后再查一次"待处理的 note_off"** ✓
-            // 前面那次检查发生在建 voice **之前**；若 note_off 恰好落在"检查之后、加入 _voices 之前"
-            // 的极窄窗口里，它会被存进 pending 而**没人消费** ✗ ⇒ 既让这个音继续响、
-            // 又会把那条 pending 留给**下一个同音高音符**（错误地把它静音 ✗）。
-            // 现在在同一把锁里补一次，两条路都堵上 ✓。
-            if (_pendingNoteOffs.TryGetValue(ev.A, out var late) && late.Count > 0) {
-                long offTime = late.Dequeue();
-                voice.EndSample = offTime;
-                voice.StopSample = Math.Min(voice.StopSample, offTime + _releaseSamples);
-                Console.Error.WriteLine($"[engine] 起音后立刻收到松开的 note_off（tone={ev.A}）⇒ 按松开时刻截断");
+            var staging = RentStaging();
+            var stream = _synthKernel.CreateStream(renderer);
+            _synthKernel.AttachStaging(renderer, new RingStaging(staging));
+            Console.Error.WriteLine($"[trace] {Environment.TickCount64} CreateVoice tone={ev.A} " +
+                                    $"startSample={startSample} commit={_commitFrontier} playhead={_shm.Playhead}");
+            var voice = new Voice {
+                Tone = ev.A,
+                Channel = ev.B,
+                StartSample = startSample,
+                StopSample = startSample + (long)renderer.Frames * _config.HopSize,
+                LastSample = startSample,
+                Stream = stream,
+                Staging = staging,
+                Sink = null!,
+                // K3b：标称 f0 只在 new 态需要（接续源登记）；classic 路径不做任何额外计算。
+                NominalF0 = _synthKernel.Enabled ? renderer.NominalF0OfNote() : 0.0,
+                Oto = new OtoTransFields(entry.OverlapMs, entry.ConsonantMs, entry.CutoffMs),
+            };
+            voice.Sink = (pos, span) => {
+                long absolute = voice.StartSample + pos;
+                voice.Staging.Set(absolute, span);
+                long end2 = absolute + span.Length;
+                if (end2 > voice.LastSample) voice.LastSample = end2;
+                Interlocked.Add(ref _renderedFrames, span.Length);
+            };
+            // **V85：起跑助推 —— 在把 voice 加入 `_voices` 之前，先把它第一块渲染出来** ✓✓
+            //
+            // 为什么：`FinalFrontier()` 取**所有 voice 的 `LastSample` 最小值** ✓，
+            // 而新 voice 的 `LastSample == StartSample == 提交前沿` ✗ ⇒ 它把提交前沿**钉在原地** ✗，
+            // 直到渲染循环下一次轮到它（≈9 ms）。用户"歌词表快速连续触发"时新 voice 不断出现
+            // ⇒ 提交前沿**持续被钉住** ⇒ 宿主读不到数据 ⇒ 真机 13.8% 欠载 ✗（日志：`写头 = pos + 31`）。
+            //
+            // **必须放在 `_voices.Add` 之前** ✗：此时只有本线程能碰到这个 voice ✓，
+            // 渲染循环不可能并发渲染它（放在加入之后会产生数据竞争 ✗）。
+            try {
+                RenderVoiceChunk(voice, _firstChunkFrames);
+            } catch (Exception e) {
+                Console.Error.WriteLine($"[engine] 起音助推渲染失败（tone={ev.A}，不影响后续）：{e.Message}");
             }
+            lock (_voicesLock) {
+                // **V71：补上"先于 voice 到达的 note_off"**（慢路径 bug）——
+                // 若不补，这个音会一直唱到 20 s 上限（真机现象：松开不停 ✗）。
+                // 释放时刻通常早于 voice 的起音（`startSample` 已被夹到提交前沿）⇒ `StopSample` 会小于
+                // `startSample` ⇒ 这个音**不发声**。这是正确的语义（键已经松开了）。
+                if (_pendingNoteOffs.TryGetValue(ev.A, out var pending) && pending.Count > 0) {
+                    long offTime = pending.Dequeue();
+                    voice.EndSample = offTime;
+                    voice.StopSample = Math.Min(voice.StopSample, offTime + _releaseSamples);
+                    Console.Error.WriteLine($"[engine] 起音时发现早已松开（tone={ev.A}）：" +
+                                            $"note_off t={offTime}，起音 t={startSample} ⇒ " +
+                                            (voice.StopSample <= startSample ? "该音不发声" : "按松开时刻截断"));
+                }
+                // **V79 已撤销（V80）**：那条"同音高重触发 ⇒ 释放旧发声"的判据是**猜**的 ✗ ——
+                // 宿主也可能**故意**让两个同音高音符重叠（合法的复音 ✓），砍掉旧音就会破坏正常演奏 ✓。
+                // 实测：该判据在真机上**一次都没触发**（0 行），而它带来的风险是实打实的 ⇒ 撤掉 ✓。
+                // **复音上限 + 偷声**：漏掉一个 note_off（DAW 抖动、panic、或宿主只发 note-on）
+                // 就会让声音只增不减，直到渲染被压死、整段音频变成大片静音（真机与自测都踩到过：
+                // 峰值涨到单音的 3 倍、静音比例 74%）。这里到上限就偷掉最老的一路，给它一个短释放。
+                if (_voices.Count >= MaxVoices) {
+                    Voice? oldest = null;
+                    foreach (var v in _voices) {
+                        if (oldest == null || v.StartSample < oldest.StartSample) oldest = v;
+                    }
+                    if (oldest != null) {
+                        oldest.EndSample = startSample;
+                        oldest.StopSample = Math.Min(oldest.StopSample, startSample + _releaseSamples / 2);
+                        // **K3b**：被偷声的 voice 不能作为接续源（任务书 §3 规则 1）。
+                        oldest.NoContinuation = true;
+                        Interlocked.Increment(ref _voiceSteals);
+                    }
+                }
+                _voices.Add(voice);
+                // **V81：建好之后再查一次"待处理的 note_off"** ✓
+                // 前面那次检查发生在建 voice **之前**；若 note_off 恰好落在"检查之后、加入 _voices 之前"
+                // 的极窄窗口里，它会被存进 pending 而**没人消费** ✗ ⇒ 既让这个音继续响、
+                // 又会把那条 pending 留给**下一个同音高音符**（错误地把它静音 ✗）。
+                // 现在在同一把锁里补一次，两条路都堵上 ✓。
+                if (_pendingNoteOffs.TryGetValue(ev.A, out var late) && late.Count > 0) {
+                    long offTime = late.Dequeue();
+                    voice.EndSample = offTime;
+                    voice.StopSample = Math.Min(voice.StopSample, offTime + _releaseSamples);
+                    Console.Error.WriteLine($"[engine] 起音后立刻收到松开的 note_off（tone={ev.A}）⇒ 按松开时刻截断");
+                }
+            }
+            Interlocked.Increment(ref _notesStarted);
+            _firstChunkPending = true; // 下一次渲染迭代用首块尺寸，尽快交出第一段声音
+        } finally {
+            // 首块已写完（或构造/渲染失败）：解除钉住。此时 voice 要么已在 `_voices` 里（`LastSample` 接管前沿），
+            // 要么根本建不出来（不发声）——两种情况下都不该再按住提交。
+            lock (_frontierGate) _pendingVoiceStarts.Remove(startSample);
         }
-        Interlocked.Increment(ref _notesStarted);
-        _firstChunkPending = true; // 下一次渲染迭代用首块尺寸，尽快交出第一段声音
     }
 
     /// <summary>

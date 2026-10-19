@@ -65,3 +65,21 @@
 
 - **每个里程碑结束**复审一次本表：更新概率/影响、补验证结果、关闭已消除项。
 - 任何 🔴 项若在 M2 结束时仍无"验证方式"，则冻结新功能开发，先补验证。
+
+---
+
+## 附录 C：开源合规专项审查（2026-10-19，发布方）
+
+**结论：合规定案 = OpenUTAU 算法的使用全部合规；仓库此前缺 LICENSE/第三方声明两文件——已补（`LICENSE` MPL-2.0 全文 + `THIRD-PARTY-NOTICES.md`）。**
+
+| # | 审查点 | 结论 | 证据 |
+|---|---|---|---|
+| C1 | OpenUTAU 主仓库许可 | **MIT**（LICENSE.txt 原文取证：Copyright (c) 2014 StAkira；websearch 2026-10-19，stakira/OpenUtau→openutau/OpenUtau） | https://github.com/openutau/OpenUtau/blob/master/LICENSE.txt |
+| C2 | worldline.dll（分析器 + classic 链） | MIT 未修改二进制经 P/Invoke——MIT 允许再分发（保留声明即合规） | THIRD-PARTY §1 |
+| C3 | OpenUtau.Core.dll | 运行时从用户本机安装解析引用、**不随本项目分发**——无再分发义务产生 | docs/00 / THIRD-PARTY §1 |
+| C4 | classic 链逐位对齐 OpenUTAU 输出 | 使用其"算法行为"＝使用 MIT 作品，无额外义务（MIT 无 copyleft） | C1 |
+| C5 | CLAP / clap-wrapper / VST3 SDK | 全 MIT（v0.16.0 tag 取证 2026-10-18 S1c；v3.8.0_build_66 同） | docs/04 V129 + THIRD-PARTY §2-4 |
+| C6 | MPL-2.0 与 MIT 依赖的组合 | 兼容：MIT 代码可并入 MPL 更大作品；MPL 仅对本仓库自身文件保留 file-level copyleft | LICENSE Exhibit A |
+| C7 | 音源/素材 | 不打包不分发（R 纪律本体）；用户音源授权自担 | R-30 系 |
+| C8 | 命名 "OpenUtauLive" | 上游**无正式商标政策**（无明文限制或委托授权）；为避免"背书/隶属"暗示，发行页/README 已写明功能从属关系；**后续如上游提出异议，改名预案在案（live 后缀为独立作品名）** | 本附录 |
+| C9 | 待办 | 未来发布安装包时：把 THIRD-PARTY-NOTICES.md 与 LICENSE 一并打入；签名/信誉问题按 F/U 登记 | ROADMAP |

@@ -208,8 +208,8 @@ powershell -NoProfile -File scripts\soak.ps1 -State new -Hours 24
 
 ## 许可
 
-- **本项目自身：MPL-2.0**（与官方参考插件 `openutau-vst-bridge` 一致）。
-- 依赖：OpenUTAU / worldline.dll（MIT，保留版权声明）、CLAP（MIT）、clap-wrapper（MIT）、VST3 SDK 3.8+（MIT）。
+- **本项目自身：MPL-2.0**（全文见 `LICENSE`；与官方参考插件 `openutau-vst-bridge` 一致，便于复用其骨架）。
+- 依赖：OpenUTAU / worldline.dll（MIT，保留版权声明）、CLAP（MIT）、clap-wrapper（MIT）、VST3 SDK 3.8+（MIT）。全部第三方声明逐条见 `THIRD-PARTY-NOTICES.md`；合规审查记录见 `docs/03-risk-register.md` 附录 C。
 - **不包含**任何 UTAU 音源，也不捆绑第三方 resampler（moresampler / fresamp / wavtool 系列许可不可查；macres / RUCE 为 GPL-3.0）。
 
 ## 平台
