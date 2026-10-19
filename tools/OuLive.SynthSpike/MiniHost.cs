@@ -65,7 +65,8 @@ internal static class MiniHost {
             string synthK = "new", double movWindowMs = 0, double longReleaseMs = 0,
             string? lyricsFile = null, (int Cc, double Value, double AtMs)[]? ccEvents = null, int? ccEnv = null,
             IReadOnlyList<NoteSpec>? injectedNotes = null, bool resetLyricsAfterWarmup = false,
-            IReadOnlyList<(string Key, string Value)>? envOverrides = null) {
+            IReadOnlyList<(string Key, string Value)>? envOverrides = null,
+            bool waitCommitBeforeEvents = false) {
         var result = new Result { Rate = rate };
         string exe = engineExe != null
             ? (Path.IsPathRooted(engineExe) ? engineExe : Path.Combine(root, engineExe))
@@ -286,9 +287,17 @@ internal static class MiniHost {
                 shm.Playhead = pos;
                 while (ei < evs.Count && evs[ei].At < pos + n) {
                     var e = evs[ei++];
+                    // **K6 S6 确定性门**：NoteOn 的落点钉到“本块结束 + 352 样本”
+                    // （= 非 paced 下 `commitFrontier` 的稳定值；S5 raw 的 H/T 落点即由此而来）。
+                    // NoteOff / CC 保持原口径 ⇒ 触边/长释出的相对时序与 S5 完全同形。
+                    long at = e.At;
+                    if (waitCommitBeforeEvents && !paced && e.Type == (int)OuLiveEventType.NoteOn)
+                        at = pos + n + 352;
+                    else
+                        at = Math.Max(0, Math.Min(e.At, pos + n - 1));
                     shm.TryPushEvent(new OuLiveEvent {
                         Type = e.Type, A = e.A, B = e.B, Value = e.V,
-                        SampleTime = Math.Max(0, Math.Min(e.At, pos + n - 1)),
+                        SampleTime = at,
                     });
                 }
                 if (paced) {

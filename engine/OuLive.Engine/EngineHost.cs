@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Sockets;
 using System.Text;
@@ -121,6 +122,16 @@ public sealed class EngineHost : IDisposable {
 
     /// <summary>**V97**：由 CC 选中的歌词下标（-1 = 没选过 ⇒ 走顺序消耗 ✓）。</summary>
     int _lyricSelect = -1;
+
+    // ---- K6 S6 / D-S5-1：`[bind] word-mode`（取词来源；与 `select-mode` 的生命周期正交）
+    /// <summary>**K6 S6**：`word-mode`。0 = `sequence`（缺省：顺位逐字消耗，选择源**生效一次**）；
+    /// 1 = `select`（粘滞：最后一次选择决定每音，= S4 之前的 hold 行为）。</summary>
+    volatile int _wordMode;
+    /// <summary>**K6 S6**：`[bind] select-mode=once`（仅 `word-mode=select` 有意义）；false = hold（缺省）。</summary>
+    volatile bool _selectOnce;
+    /// <summary>**K6 S6**：表文件显式写了 `word-mode` ⇒ 每个 note_on 打一行“取词”诊断（仪器/owner 可查）。
+    /// 未写时保持旧日志面（旧表零新增行）。</summary>
+    volatile bool _wordModeConfigured;
 
     /// <summary>**V97/V119**：`OULIVE_CC_LYRIC` 的**显式**值（未设 = -1）。用于 `[bind] cc` 的优先级判定：
     /// env 显式设定 ⇒ 覆盖 `[bind] cc`（与 legacy 同优先级，兼容既有部署）。</summary>
@@ -423,6 +434,11 @@ public sealed class EngineHost : IDisposable {
         Port = ((IPEndPoint)_listener.LocalEndpoint).Port;
 
         _renderThread = new Thread(RenderLoop) { IsBackground = true, Name = "ou-live-render", Priority = ThreadPriority.Highest };
+        _originalError = Console.Error;
+        _asyncLogThread = new Thread(AsyncLogLoop) { IsBackground = true, Name = "ou-live-log" };
+        _asyncLogThread.Start();
+        // **K6 S6 (vi)**：从此引擎内所有 Console.Error.WriteLine 走异步队列（渲染线程零 stderr I/O）。
+        Console.SetError(new QueueErrorWriter(this));
         _renderThread.Start();
         _commitThread = new Thread(CommitLoop) { IsBackground = true, Name = "ou-live-commit", Priority = ThreadPriority.Highest };
         _commitThread.Start();
@@ -565,15 +581,51 @@ public sealed class EngineHost : IDisposable {
             }
         }
 
-        // ---- select-mode（R9 缺省 hold = 现状；once 本批不做）
+        // ---- K6 S6 / D-S5-1：word-mode（sequence 缺省 / select 粘滞）
+        // 注意：字段可能不存在（旧表）⇒ 默认 sequence；旧输入的音符内容与时序不变，
+        // 仅“选择源的生命周期”按 owner §30 裁定改为 once（D-S5-2）。
+        _wordModeConfigured = bind.ContainsKey("word-mode");
+        if (bind.TryGetValue("word-mode", out string? wmRaw)) {
+            string wm = wmRaw.Trim().ToLowerInvariant();
+            if (wm == "sequence" || wm.Length == 0) {
+                _wordMode = 0;
+                notes.Add("word-mode=sequence（顺位逐字消耗；选择源生效一次）");
+            } else if (wm == "select") {
+                _wordMode = 1;
+                notes.Add("word-mode=select（粘滞：最后一次选择决定每音）");
+            } else {
+                _wordMode = 0;
+                _wordModeConfigured = true;   // 显式写了非法值也打取词诊断，便于定位
+                notes.Add($"word-mode=`{wmRaw.Trim()}` 未实现（只认 sequence/select）⇒ 按 sequence");
+            }
+        }
+
+        // ---- select-mode（R9 缺省 hold；K6 S6 起 once 已实现，仅在 select 模式下生效）
         if (bind.TryGetValue("select-mode", out string? selRaw)) {
             string sel = selRaw.Trim().ToLowerInvariant();
             if (sel == "hold" || sel.Length == 0) {
-                notes.Add("select-mode=hold（缺省 = 现状：CC 持值持续选择）");
+                _selectOnce = false;
+                notes.Add(_wordMode == 1
+                    ? "select-mode=hold（缺省 = 现状：CC 持值持续选择）"
+                    : "select-mode=hold（word-mode=sequence 下忽略：选择源总是生效一次）");
+            } else if (sel == "once") {
+                _selectOnce = true;
+                notes.Add(_wordMode == 1
+                    ? "select-mode=once（选择只对下一个音符生效，消费后回到顺位）"
+                    : "select-mode=once（word-mode=sequence 下忽略：选择源本来就是一次）");
             } else {
-                notes.Add($"select-mode=`{selRaw.Trim()}` 本批未实现（只认 hold）⇒ 按 hold");
+                _selectOnce = false;
+                notes.Add($"select-mode=`{selRaw.Trim()}` 未实现（只认 hold/once）⇒ 按 hold");
             }
+        } else {
+            _selectOnce = false;
         }
+
+        Console.Error.WriteLine($"[engine] 词模式 word-mode={(_wordMode == 1 ? "select" : "sequence")}" +
+            (_wordMode == 1
+                ? (_selectOnce ? "（粘滞+once：选择只对下一个音符生效）" : "（粘滞 hold：最后一次选中决定每音）")
+                : "（缺省：顺位逐字消耗；选择源生效一次）") +
+            (_wordModeConfigured ? "" : "｜未写 word-mode ⇒ 按缺省 sequence"));
 
         // ---- K5 B3：note（NoteNumber 区间；缺省关 = 失效安全，R4）
         //
@@ -760,6 +812,44 @@ public sealed class EngineHost : IDisposable {
     /// <summary>**V96**：弯音日志限流（每秒最多一条 ✓）。</summary>
     long _lastBendLogTicks;
     long _lastLyricLogTicks;
+
+    // ---- K6 S6 (vi)：渲染线程异步日志（F-S5-3）
+    /// <summary>
+    /// 渲染线程上的选择日志只入队，由 `ou-live-log` 后台线程写 stderr。
+    /// 这样 CC 首击不再在渲染 pass 里阻塞（S5 T-q 实测可把落点推后一个宿主块 = 512 样本）。
+    /// 有界队列（满则丢弃）保证**永不反压渲染线程**；日志本身只是诊断，丢失优于扰动音路。
+    /// </summary>
+    readonly BlockingCollection<string> _asyncLog = new(new ConcurrentQueue<string>(), 512);
+    Thread? _asyncLogThread;
+    TextWriter? _originalError;
+
+    void EnqueueLog(string line) {
+        try {
+            if (!_asyncLog.IsAddingCompleted) _asyncLog.TryAdd(line);   // 满/已完成 ⇒ false（丢一行诊断），绝不阻塞
+        } catch (InvalidOperationException) { }
+    }
+
+    void AsyncLogLoop() {
+        TextWriter sink = _originalError ?? Console.Error;
+        foreach (string line in _asyncLog.GetConsumingEnumerable()) {
+            try { sink.WriteLine(line); } catch { /* 进程退出/管道关闭 */ }
+        }
+    }
+
+    /// <summary>进程级异步 stderr：引擎内所有 `Console.Error.WriteLine`（含渲染线程的 legato/trace/诊断）
+    /// 都只入队；`ou-live-log` 线程独占真正的 stderr I/O。⇒ 渲染 pass 不再被日志阻塞（F-S5-3/(vi)）。</summary>
+    sealed class QueueErrorWriter(EngineHost host) : TextWriter {
+        public override Encoding Encoding => Encoding.UTF8;
+        public override void WriteLine(string? value) => host.EnqueueLog(value ?? string.Empty);
+        public override void WriteLine() => host.EnqueueLog(string.Empty);
+        public override void Write(string? value) { if (value != null) host.EnqueueLog(value); }
+        public override void Write(char value) => host.EnqueueLog(value.ToString());
+        public override void Flush() {
+            // 仅异常路径（Crash）会显式 Flush：等后台线程把已入队行写完，最多 500 ms。
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            while (host._asyncLog.Count > 0 && sw.ElapsedMilliseconds < 500) Thread.Sleep(1);
+        }
+    }
 
     /// <summary>**V97**：歌词选择日志限流（每秒最多一条 ✓）。</summary>
     bool _lyricLogDue() {
@@ -1491,9 +1581,9 @@ public sealed class EngineHost : IDisposable {
                         int raw = (int)Math.Round(Math.Clamp(ev.Value, 0.0, 1.0) * 127.0);
                         _lyricSelect = Math.Clamp(raw - _ccBase, 0, n - 1);
                         if (_lyricLogDue()) {
-                            Console.Error.WriteLine(
+                            EnqueueLog(
                                 $"[engine] 歌词选择（direct）CC{ev.A} = {raw} − base {_ccBase} ⇒ 音素 #{_lyricSelect + 1}/{n}「{_lyrics[_lyricSelect]}」" +
-                                $"（下一个音符用它 ✓；顺序指针接到它之后 ✓）");
+                                $"（{(_wordMode == 1 ? "select=hold ⇒ 之后保持 ✓" : "sequence=once ⇒ 下一个音符用它，随后顺位继续 ✓")}）");
                         }
                         break;
                     }
@@ -1502,12 +1592,12 @@ public sealed class EngineHost : IDisposable {
                         int idx = (int)Math.Round(v * (n - 1));
                         _lyricSelect = Math.Clamp(idx, 0, n - 1);
                         if (_lyricLogDue()) {
-                            Console.Error.WriteLine(
+                            EnqueueLog(
                                 $"[engine] 歌词选择 CC{ev.A} = {ev.Value * 127:F0} ⇒ 音素 #{_lyricSelect + 1}/{n}「{_lyrics[_lyricSelect]}」" +
-                                $"（下一个音符用它 ✓；顺序指针接到它之后 ✓）");
+                                $"（{(_wordMode == 1 ? "select=hold ⇒ 之后保持 ✓" : "sequence=once ⇒ 下一个音符用它，随后顺位继续 ✓")}）");
                         }
                     } else if (_lyricLogDue()) {
-                        Console.Error.WriteLine($"[engine] 歌词选择 CC{ev.A} 收到，但歌词表为空（用 OULIVE_LYRICS 设置 ✓）");
+                        EnqueueLog($"[engine] 歌词选择 CC{ev.A} 收到，但歌词表为空（用 OULIVE_LYRICS 设置 ✓）");
                     }
                     break;
                 }
@@ -2041,12 +2131,13 @@ public sealed class EngineHost : IDisposable {
             // `note-sound=0`：静默选择（= keyswitch 语义，只钉"下一个音符用哪个音素"，本键不发声）。
             if (_bindNoteLo >= 0 && tone >= _bindNoteLo && tone <= _bindNoteHi && _lyrics.Length > 0) {
                 int noteIdx = MapNoteToIndex(tone, _lyrics.Length);
-                _lyricSelect = noteIdx;   // R9 缺省 hold：选择保持（= CC 选择同一槽）
+                _lyricSelect = noteIdx;   // 选择槽（word-mode=sequence ⇒ 下一次消费后复位；select ⇒ hold）
                 if (_lyricLogDue()) {
-                    Console.Error.WriteLine($"[engine] 歌词选择（Note）{tone} 落在 note 区 [{_bindNoteLo},{_bindNoteHi}]" +
+                    EnqueueLog($"[engine] 歌词选择（Note）{tone} 落在 note 区 [{_bindNoteLo},{_bindNoteHi}]" +
                                             $"（{_noteMode}）⇒ 音素 #{noteIdx + 1}/{_lyrics.Length}「{_lyrics[noteIdx]}」" +
                                             (_noteSound
-                                                ? "（note-sound=1：select-and-sing ⇒ 本键也发声 ✓；下一个音符用它 ✓）"
+                                                ? "（note-sound=1：select-and-sing ⇒ 本键也发声 ✓；" +
+                                                  (_wordMode == 1 ? "select=hold ⇒ 之后保持 ✓）" : "sequence=once ⇒ 仅下一个音符 ✓）")
                                                 : "（note-sound=0：静默选择 ⇒ 本键不发声，只钉下一个音符 ✓）"));
                 }
                 if (!_noteSound) return null;   // 静默选择：照 keyswitch 语义只选不唱
@@ -2067,20 +2158,37 @@ public sealed class EngineHost : IDisposable {
                 knob = Math.Clamp((int)Math.Floor((k - 0.0005) / 0.9995 * _lyrics.Length), 0, _lyrics.Length - 1);
             }
             if (knob >= 0 && _lyricLogDue()) {
-                Console.Error.WriteLine($"[engine] 歌词旋钮 Lyric01={k:F4} ⇒ 音素 #{knob + 1}/{_lyrics.Length}「{_lyrics[knob]}」✓" +
+                EnqueueLog($"[engine] 歌词旋钮 Lyric01={k:F4} ⇒ 音素 #{knob + 1}/{_lyrics.Length}「{_lyrics[knob]}」✓" +
                                         $"（0 = 不指定 ⇒ 顺序消耗 ✓）");
             }
-            lyric = knob >= 0
-                ? _lyrics[knob]
-                : (_lyricSelect >= 0 && _lyricSelect < _lyrics.Length
-                    ? _lyrics[_lyricSelect]
-                    : (_lyrics.Length > 0 ? _lyrics[_lyricIndex % _lyrics.Length] : "a"));
+            bool usedSelect = false;
+            int chosenIdx = 0;
             if (knob >= 0) {
+                chosenIdx = knob;
+                lyric = _lyrics[knob];
                 _lyricIndex = knob + 1;          // 顺序指针接在旋钮选中的项之后 ✓
-            } else if (_lyricSelect >= 0) {
-                _lyricIndex = _lyricSelect + 1;   // 顺序指针接在 CC 选中项之后 ✓
+            } else if (_lyricSelect >= 0 && _lyricSelect < _lyrics.Length && _lyrics.Length > 0) {
+                usedSelect = true;
+                chosenIdx = _lyricSelect;
+                lyric = _lyrics[_lyricSelect];
+                _lyricIndex = _lyricSelect + 1;   // 顺序指针接在选中项之后（K5-B2 公文：顺位=下标+1）
+                // **K6 S6 / D-S5-2**：sequence = 选择源生效一次（消费后复位）；
+                // select = 粘滞 hold（`select-mode=once` 时才复位）。
+                if (_wordMode == 0 || _selectOnce) _lyricSelect = -1;
             } else {
+                chosenIdx = _lyrics.Length > 0 ? _lyricIndex % _lyrics.Length : 0;
+                lyric = _lyrics.Length > 0 ? _lyrics[chosenIdx] : "a";
                 _lyricIndex++;
+            }
+            // **K6 S6**：显式写了 `word-mode` 的表 ⇒ 每音一行取词证据（仪器/owner 核对 once 与顺位+1）。
+            // 走异步日志队列：与 CC 选择日志同族，渲染线程只入队、不做 stderr I/O（F-S5-3/(vi)）。
+            if (_wordModeConfigured) {
+                string src = knob >= 0 ? "旋钮" : (usedSelect
+                    ? (_wordMode == 1 ? (_selectOnce ? "选择(once)" : "选择(hold)") : "选择(once)")
+                    : "顺位");
+                EnqueueLog($"[engine] 取词 word-mode={(_wordMode == 1 ? "select" : "sequence")}：" +
+                           $"tone={tone} ⇒ 音素 #{chosenIdx + 1}/{_lyrics.Length}「{lyric}」" +
+                           $"（来源={src}；顺位指针={_lyricIndex}）");
             }
         }
         var exact = _voicebank.Lookup(lyric, tone);
@@ -2369,6 +2477,13 @@ public sealed class EngineHost : IDisposable {
 
     public void Dispose() {
         _cts.Cancel();
+        try {
+            _asyncLog.CompleteAdding();
+            _asyncLogThread?.Join(1000);
+        } catch { }
+        if (_originalError != null) {
+            try { Console.SetError(_originalError); } catch { }
+        }
         _shm.ClearAlive();
         _listener?.Stop();
         _shm.Dispose();

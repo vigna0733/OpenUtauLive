@@ -5071,3 +5071,133 @@ plugin/build/Release/
 `cmake --build plugin/build --config Release --target ou_live_vst3`。
 离线仪器 `artifacts/k6s1c/vst3_host_smoke.cpp`（最小 VST3 host：工厂/类/TUID/参数/IPlugView/装卸循环/DBWIN 日志捕获）+
 `build-harness.bat`；K 锚 `artifacts/k6s1c/reg.ps1` + raw `k6s1c-reg-*.txt` + `k6s1c-classic-anchor.txt`；raw `vst3-smoke.txt` / `vst3-missing.txt` / `vst3-host-plugin.log`；文档 `docs/07` §12 + 本 V129（含 **偏差表 v40**）。
+
+---
+
+## V130 ｜ K6 §29 **S5 诊断轮回填**：LISTBOX 点选“音头裁剪感”的三选一归因 + 预卷 + 512 样本（2026-10-19）
+
+**依据**：`tasks/K6-插件UI.md` §29/§30；诊断报告 `artifacts/k6s5/report.md`（原始数字 `instrument.md` / `real-preroll.md`）。基线 = S5 仪器提交 **`1636f29`**。本轮**只补文档**：S5 的 `engine/`、`plugin/`、`shared/`、`scripts/`、kernels **零 diff**（仅 `tools/OuLive.SynthSpike/` 仪器）。
+
+### 1. 结论（机制定案）
+
+| 假设 | 判定 | 数字证据 |
+|---|---|---|
+| **(i) mid-note 重取词瞬移** | **证伪** | `_lyricSelect` 唯一消费点 = `PickEntry`（`EngineHost.cs:2075-2081`），只在 note_on；C（按住 + 中途 CC）CC 后 1200 ms **0 样本差**，无第二次 `CreateVoice` |
+| **(ii) 160 ms 长释出吞新音头** | **证伪（只延长旧音尾）** | 同事件 160 ms vs `OULIVE_LEGATO_LONG_RELEASE_MS=0`：0–20 ms RMS 0.07030 vs 0.06925、20–50 ms 0.10481 vs 0.10085（≤2%），160 ms 后**逐位相同** |
+| **(iii) morph 80 ms 窗改写新音头** | **证实为机制，但与点选无关** | L/T 连音 vs 独立 `ka`：0–80 ms 互相关 0.70、0–20 ms RMS 0 → 0.0607；80–800 ms RMS 相同；顺位/点选在同词同时序下 **diff = 0** |
+| **(iv) hold 同词重复** | **行为差异证实**（是否等于 owner 听感未定） | `PickEntry` 消费后从不清 `_lyricSelect`（R9 hold）⇒ 点选后每音同词；H 0–20 ms RMS 0.04428 vs L 0.06074（prev 词不同 ⇒ 描述性） |
+| **(v) 预卷 < 先行 ⇒ 音头截断** | **本音源证伪** | `あ/か` 60 vs 120 互相关 1.00000；`さ/す` 对齐后 **0.99130 / 0.99495**（lag −50/−60 ms）⇒ 只裁前导静音 |
+| **(vi) CC 选择日志在渲染线程扰动落点** | **次要风险（S6 修）** | S5 T-q 落点 **44384 vs 44896（差 512 样本）**、样本 diff 6745；落点相同的 L/L-q/T 顺位 vs 点选全 **0** |
+
+### 2. 波形级判定（S5 原始）
+
+| 对比 | 区段 | 最大样本差 | 不同样本数 | 判定 |
+|---|---|---:|---:|---|
+| A 顺位 vs B 点选（gap，同词 `ka`） | n2 起 800 ms | 0.00000000 | 0 | 逐位相同 |
+| L 连音顺位 vs 点选（同词） | n2 起 800 ms | 0.00000000 | 0 | 逐位相同 |
+| T 触边顺位 vs 点选（同词） | n2 起 800 ms | 0.00000000 | 0 | 逐位相同 |
+| D 点选后单音 vs R-ka 独立全渲染 | 前 120 ms | — | — | 互相关 **1.00000** |
+| H hold（相邻两音同词） | n2 起 800 ms | 0.21645017 | 35280 | 不同（n1 词不同，预期） |
+| L-q 限流预热（落点同为 44896） | n2 起 800 ms | 0.00000000 | 0 | 逐位相同 |
+| T-q 限流预热（落点 44896 vs 44384） | n2 起 800 ms | 0.25728768 | 6745 | 时序扰动（非音头裁剪） |
+
+**归因一句话**：点选在**同一词、同一时序**下与顺位**逐位相同**；能改音头的只有**连音 morph 的 80 ms 窗**（模式无关）；点选特异的是**词序列**（hold 同词重复）。S5 未能把 owner 的“单字音头短”归因到点选路径，需按场景判定树回填（单音/连奏/连续多音）。
+
+### 3. 命令 / 产物
+
+```powershell
+tools\OuLive.SynthSpike\bin\Release\net10.0\OuLive.SynthSpike.exe --k6s5round --voicebank testdata\synth-voicebank --rate 44100
+tools\OuLive.SynthSpike\bin\Release\net10.0\OuLive.SynthSpike.exe --k6s5real --voicebank "%OULIVE_VOICEBANK%" --rate 44100
+```
+
+`artifacts/k6s5/`：`report.md`、`instrument.md`、`real-preroll.md`、`k6s5-*.wav`（A/B/C/D/L/T/H + R-a/R-ka + 真音源 `あ/か/さ/す` × 预卷 60/120）。
+工具改动：`MiniHost.cs` +2 可选参数（`resetLyricsAfterWarmup` / `envOverrides`）、`Program.cs` 两个钩子、新 `ReportK6s5.cs`；**引擎/插件零 diff**。
+
+---
+
+## V131 ｜ K6 §30 **S6：word-mode 注册表（sequence/select）+ 选择源 once + (vi) 日志线程修复**（2026-10-19）
+
+**依据**：`tasks/K6-插件UI.md` §30（D-S5-1 / D-S5-2）；S5 报告 `artifacts/k6s5/report.md`；K5-B2 公文（顺位 = 下标 + 1）。基线 HEAD **`9ba3fa3`**（S5 仪器已入 `1636f29`）；本轮 = S6 批。
+
+### 1. 引擎语义（`[bind] word-mode`）
+
+| 字段 | 值 | 取词 / 选择源生命周期 |
+|---|---|---|
+| `word-mode`（缺省） | **`sequence`** | 顺位逐字消耗；CC / 点选 / `[bind] note` **生效一次**——下一个 note_on 取选中项，随后顺位指针 = 选中 + 1 继续。**这是 owner 要的“初版直接录词”** |
+| `word-mode` | **`select`** | **粘滞 hold**：最后一次选中决定每音（= S4/K5 的旧行为显式化；CC 常驻控制场景） |
+| `word-mode` | 非法值 | 日志一行 + **按缺省 sequence**（不猜；不报错/不退回 legacy） |
+| `select-mode` | `hold`（缺省）/ `once` | 仅 `select` 模式有意义；`sequence` 下忽略（选择源本来就是一次） |
+| keyswitch | — | 两种模式都复位顺位指针并清选择（K3 纪律不变） |
+
+- 载入日志：`[engine] 词模式 word-mode=sequence（缺省：顺位逐字消耗；选择源生效一次）` / `word-mode=select（粘滞 hold：最后一次选中决定每音）`。
+- 显式写了 `word-mode` 的表，每个 note_on 追加一行 `[engine] 取词 word-mode=…：tone=… ⇒ 音素 #k/N「…」（来源=选择(once)/选择(hold)/顺位；顺位指针=…）`。
+- `Plugin` 侧同一 `[bind]` 解析：**解析存储 + 打日志，行为由引擎执行**；未知 `word-mode` 只打一行回落日志，**不报错、不降级 legacy**。
+
+### 2. (vi) 渲染线程日志修复
+
+- `EngineHost` 新增进程级 **异步 stderr 队列**（`ou-live-log` 后台线程；有界 512、满则丢诊断、绝不反压）。`Start()` 后所有 `Console.Error.WriteLine`（含 CC 选择、`[engine][legato]`、`[trace] CreateVoice`）只入队；渲染线程**零 stderr I/O**。
+- `Crash()` 前的 `Flush()` 最多等 500 ms 排空；正常 `Dispose()` 先 `CompleteAdding()` + `Join(1000)` 再还原 stderr。
+- **S6 仪器附加确定性门**（仅 `tools/`）：NoteOn 的注入落点钉到“本块结束 + 352 样本”（= S5 raw 的 H/T 稳定落点），NoteOff/CC 保持原口径。理由：复跑发现**无 CC 的重复 T run 也会在 44896/44384 之间跳** ⇒ 512 样本首先是宿主/提交线程调度抖动；确定性门把这一混杂量固定后，才能把“日志是否推落点”单独判死。
+
+### 3. 验收数字（`--k6s6round`；产物 `artifacts/k6s6/`）
+
+| 场景 | S6 声部序列 | 判定 |
+|---|---|---|
+| H-seq（CC `ka` @200 ms） | **`ka → a`** | sequence：选中后下一音换回顺位 ✓ |
+| H-default（表里**不写** `word-mode`） | 与 H-seq 对齐样本 **diff = 0** | 缺省 = sequence ✓ |
+| H-select（`word-mode=select`） | **`ka → ka`** | 粘滞 hold ✓ |
+| H-seq3（四行表 `a/ka/a/ka`，CC 选 `ka`） | **`ka → a → ka`** | 顺位指针 = 选中 + 1 继续 ✓ |
+
+| 样本级对比 | 最大差 / 不同样本 | 判定 |
+|---|---:|---|
+| S6 A(seq) vs B(seq 点选)（`ka`） | 0 / 0 | 点选音路未变 |
+| S6 C 按住（无 CC）vs 中途点选 | 0 / 0 | 发声中 voice 未重取词 |
+| S6 H-select vs **S5 raw H**（旧 hold） | 0 / 0 | select = 旧行为逐位相同（落点同为 44896） |
+| S6 T-seq vs **S5 raw T** | 0 / 0 | 触边/长释出音头与 S5 逐位相同（落点 44896） |
+| S6 A/B/D vs S5 raw A/B/D | 0 / 0 | 点选音路与引擎时序未破坏 |
+| **S6 T-seq vs T-quiet（CC 日志路径）** | **0 / 0；落点 44896 / 44896** | **(vi) 修复 ✓**（S5 raw 对照：44384 vs 44896 = 512 样本） |
+
+### 4. K 锚全量（`artifacts/k6s6/reg.ps1`）
+
+| 锚 | 结果 |
+|---|---|
+| ABI | **25/25，与 S1 raw 零行差**（`k6s6-reg-abi.txt` 与 `k6s4-reg-abi.txt` diff = 0） |
+| classic | `k6s6-classic.wav` 与 `k6s4-classic.wav` **SHA256 完全相同**（`2C0269E5…AB15`）；classic data/whole 锚不变 |
+| k3b | **8/8**（全场景逐位） |
+| k4a | synth + real 两源：**N1 全锚零变、N2 四分量一致** |
+| convert | classic `1672dfed…80b1`、new `e9ff050f…6bc8`（与 S4 同 sha） |
+| assert | `aeq b2159cc8…63fa`（chunk=whole）；`areset 342fca46…7e39`（Reset 后逐位相同） |
+| clap_check | **exit = 0**；stderr 独立落盘 269 B |
+| capture | 12 例（legacy / modern / BOM / 错误行号）通过 |
+
+### 5. 双端 parity（K5 B1b 12 例 + 新增 word-mode 3 例）
+
+`artifacts/k6s6/parity.ps1` → `parity.txt`：12 例重跑 **ALL-VERDICTS-MATCH = True**（行序 diff = 0；legacy 走 legacy；错误行号双端一致）；
+新增 `word-mode=sequence` / `select` / 未知值 `loop`：插件均**不报格式错误、不降级 legacy**，行序 `a|ka|a`，插件与引擎日志都出现 `word-mode`；未知值按 sequence 回落。证据 `artifacts/k5b1b-s6-wordmode-{seq,select,unknown}.log`。
+
+### 6. 构建指纹
+
+| 文件 | 大小 | SHA256 |
+|---|---:|---|
+| `engine/.../OuLive.Engine.dll` | 127 488 B | `8639E26A01C19059EADE82CA07C86B8A45D0CBAFD29A6825F9A6F3CA41B67FA3` |
+| `engine/.../OuLive.Engine.exe` | 162 304 B | `22A0067413C64F94DFDB9CF8EA4D509D4EE156A465B6D63C15BD7DBE1520B7D1` |
+| `plugin/build/Release/ou_live_clap.clap` | 174 592 B | `D4E145247DFFDABADAB60B59E6D7F74479E8B1A3F05AFCCD4A9361F50106682A` |
+| `…/ou_live_clap.vst3/Contents/x86_64-win/ou_live_clap.vst3` | 441 856 B | `B9F9D6A0…F3E8`（wrapper 产物未重建） |
+| `tools/.../OuLive.SynthSpike.dll` | 489 984 B | `0E46CA475D4481B2221AD962FAED1FE524E63186F36443A40D5D224BFA9A4DDA` |
+
+启动日志（真实引擎，表含 `word-mode=sequence`）：
+`[engine] 词模式 word-mode=sequence（缺省：顺位逐字消耗；选择源生效一次）` + `[engine] 表 [bind]：激活 4 项 ⇒ … word-mode=sequence…`（`artifacts/k5b1b-s6-wordmode-seq.log`）。
+
+### 7. 偏差表 v40 → **v41**（D139–D140）
+
+**D139** **`word-mode` 注册表 + 选择源 once 定案**：`[bind] word-mode = sequence（缺省）| select`；sequence = 顺位逐字消耗 + CC/点选/`[bind] note` **生效一次**（消费后 `_lyricSelect = -1`，顺位指针 = 选中 + 1，兑现 K5-B2 公文）；select = 粘滞 hold（旧行为显式化）。`select-mode=once` 在 select 下可用；sequence 下忽略。非法值按 sequence（不猜）。旧输入的音符内容/时序不变；**CC 选择的生命周期**按 owner §30 裁定改变（D-S5-2），文件显式写 `word-mode=select` 可保留旧 hold。
+**D140** **(vi) 渲染线程日志修复**：引擎 stderr 改为进程级有界异步队列（`ou-live-log`），渲染线程不再做 stderr I/O；CC 选择日志与 legato/trace 同族排空。S6 T 场景 T-seq/T-quiet 落点 44896/44896、样本 diff 0；S5 raw T-q 的 44384 vs 44896 不再复现。**S6 复跑同时登记**：未加确定性门时，无 CC 的重复 run 也会 44896/44384 跳变 ⇒ 512 样本首先是调度抖动，日志是叠加风险；确定性门仅属仪器，不入引擎行为。
+
+> D124–D138 历史条目一字不动（承接 v18…v40）。
+
+### 8. 边界 / 交付
+
+- `plugin/src` 仅 `plugin.cpp`（`[bind] word-mode` 解析/日志）；`plugin/src/gui/**` **零 diff**；`shared/`、`scripts/`、kernels **零 diff**；K3 P6（classic/legacy 逐字不动）；参数 ID 0..4 零变化。
+- 引擎：`EngineHost.cs`（word-mode/once + 异步日志）、`TableLoader.cs`（仅注释记录开放键集合）；插件：`plugin.cpp`；工具：`MiniHost.cs`（确定性门，仅 S6 仪器）、`Program.cs`（`--k6s6round`）、新 `ReportK6s6.cs`。
+- 命令 / 产物：`artifacts/k6s6/reg.ps1`、`parity.ps1`、`instrument.md`、`parity.txt`、`k6s6-*.wav`、`k6s6-reg-*.txt`。
+- **owner 听感复判一屏**：① 表文件 `[bind]` 写 `word-mode=sequence`（或省略）⇒ 点选某行后唱歌应**每音换词**（下一音从选中行之后继续），音头应与初版顺位一致；② 写 `word-mode=select` ⇒ 点选后每音保持同一词（旧 S4 行为，raw 已验逐位相同）。若仍觉音头短，请记录“单音 detached / 连奏重叠 / 连续多音”三选一（S5 §7.3 判定树）。

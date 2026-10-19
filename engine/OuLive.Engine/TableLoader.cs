@@ -12,7 +12,8 @@ namespace OuLive.Engine;
 ///
 /// 段落（本批语义）：
 ///   · <c>[meta]</c>（可选，仅记录；<c>voicebank</c> 只打印、不改运行时音源 —— R11/R-30）
-///   · <c>[bind]</c>（可选，**解析存储**进 <see cref="TableFile.Bind"/>；本批行为零生效，B2 才接线 —— R2）
+///   · <c>[bind]</c>（可选，**解析存储**进 <see cref="TableFile.Bind"/>；B2 才接线 —— R2；
+///     K6 S6 起含 <c>word-mode=sequence|select</c>，由 <c>EngineHost.ApplyBindRegistry</c> 执行）
 ///   · <c>[table]</c>（可选，缺省 = 空表）：每行 = 一歌词条目，第一列 = 歌词文本；
 ///     其余 <c>|</c> 分列 = metadata（**本批不做 alias→oto 显式映射** —— R7）
 /// </summary>
@@ -191,7 +192,8 @@ public sealed class TableConfig {
     /// <summary>`[meta]`：仅记录（R11；`voicebank` 不接运行时源）。</summary>
     public Dictionary<string, string> Meta { get; } = new(StringComparer.OrdinalIgnoreCase);
 
-    /// <summary>`[bind]`：**解析存储**，本批行为零生效（B2 接线，R2）。</summary>
+    /// <summary>`[bind]`：**解析存储**，本批行为零生效（B2 接线，R2）。
+    /// 键集合开放（未名键照既有容忍策略：存储 + 诊断，不报错）；K6 S6 的 `word-mode` 也走这里。</summary>
     public Dictionary<string, string> Bind { get; } = new(StringComparer.OrdinalIgnoreCase);
 }
 

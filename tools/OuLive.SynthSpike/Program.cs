@@ -155,6 +155,10 @@ internal sealed class Options {
     /// <summary>`--k6s5real-words "あ,か,…"`：真要测的词（缺省 あ/か/* あ/- あ）。</summary>
     public string? K6s5RealWords;
 
+    // ---------------- K6 §30 S6（word-mode sequence/select + (vi) 日志线程修复）
+    /// <summary>`--k6s6round`：S6 仪器（word-mode once/hold + T 落点对照，产物 artifacts/k6s6/）。</summary>
+    public bool K6s6Round;
+
     /// <summary>`--k3b-step "wav,fromFrame,toFrame"` ×2：morph 窗谱步进对照（B3）。</summary>
     public string? K3bStepA, K3bStepB;
 
@@ -248,6 +252,7 @@ public static class Program {
         if (_opt.K5b3Report) return ReportK5b3.Run(root, _opt);
         if (_opt.K6s5Round) return ReportK6s5.Run(root, _opt);
         if (_opt.K6s5Real) return ReportK6s5.RunReal(root, _opt);
+        if (_opt.K6s6Round) return ReportK6s6.Run(root, _opt);
         if (_opt.K3bLive) return RunK3bLive(root);
         if (_opt.K3bpNotes != null) return ReportK3bp.Repro(root);
 
@@ -443,6 +448,7 @@ public static class Program {
                 case "--k6s5round": o.K6s5Round = true; break;
                 case "--k6s5real": o.K6s5Real = true; break;
                 case "--k6s5real-words": o.K6s5RealWords = Value("--k6s5real-words"); break;
+                case "--k6s6round": o.K6s6Round = true; break;
                 case "--k3bp-repro": o.K3bpNotes = Value("--k3bp-repro"); break;
                 case "--k3bp-notes": o.K3bpNotes = Value("--k3bp-notes"); break;
                 case "--k3bp-ms": o.K3bpMs = double.Parse(Value("--k3bp-ms") ?? "800"); break;
@@ -477,7 +483,7 @@ public static class Program {
         if (!o.Help && !o.Report && !o.ListAliases && !o.K1Report && !o.K1Ab && !o.K1Stats && !o.K1Ladder && !o.K1cProbe
             && !o.K1cContinuity && !o.K2Report && !o.K2Ab && !o.K3DriverSelfTest && !o.K3bReport && !o.K3bLive
             && !o.K4aReport && !o.K4aAb && !o.K4aAbTension3x && o.K4aDumpFrameAp == null
-            && !o.K5b2Report && !o.K5b3Report && !o.K6s5Round && !o.K6s5Real
+            && !o.K5b2Report && !o.K5b3Report && !o.K6s5Round && !o.K6s5Real && !o.K6s6Round
             && o.Legato == null && o.ConvertStereoIn == null && o.K3bStepA == null && o.K3bpNotes == null) {
             if (o.Synth is not ("classic" or "pulse" or "harmonic")) {
                 throw new ArgumentException("必须指定 --synth {classic,pulse,harmonic}");
@@ -649,6 +655,8 @@ public static class Program {
                                  样本级 diff + 前 120 ms RMS/包络/互相关；产物 artifacts/k6s5/）
           --k6s5real              K6 §29 S5：真音源预卷对照（同词 OULIVE_PREROLL_MS=60/120 的音头）
               --k6s5real-words "あ,か,…"          要测的词（缺省 あ/か/さ/す）
+          --k6s6round            K6 §30 S6：word-mode=sequence/select（once/hold）+ T 落点对照；
+                                 产物 artifacts/k6s6/（instrument.md + wav）
           --k3b-step "wav,from,to" "wav,from,to"    K3b/B3：morph 窗谱步进对照（K2 裁K2-3 口径）
           --k3bp-repro "aliasA:toneA,aliasB:toneB"  K3bp-2：A#→清音谷→G# 两音链**离线复现**（build=BuildChain，核=harmonic+ampSqrt，窗=80ms）
               --k3bp-ms <ms>             两音符长度（默认 800）

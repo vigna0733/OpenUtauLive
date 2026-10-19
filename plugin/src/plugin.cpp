@@ -526,7 +526,8 @@ bool TryLoadModernTableFile(std::vector<std::string>* out,
             DescribeKv(table.meta).c_str());
   }
   if (!table.bind.empty()) {
-    LogLine("[plugin] 表 [bind]：已解析 %zu 项（S2c-b2 起 cc/cc-mode/cc-base/knobs 由插件侧接线）：%s",
+    LogLine("[plugin] 表 [bind]：已解析 %zu 项（S2c-b2 起 cc/cc-mode/cc-base/knobs 由插件侧接线；"
+            "S6 起 word-mode 解析存储并打日志，行为由引擎执行）：%s",
             table.bind.size(), DescribeKv(table.bind).c_str());
   }
   if (bind_out != nullptr) *bind_out = table.bind;
@@ -968,6 +969,27 @@ void ApplyBindConfig(Plugin* self) {
     if (end != base_spec.c_str() && *end == '\0') cc_base = static_cast<int32_t>(v);
     else LogLine("[plugin] 表 [bind] cc-base=`%s` 非法（须整数）⇒ 忽略", base_spec.c_str());
   }
+
+  // ---- word-mode（K6 S6）：与引擎 TableLoader/ApplyBindRegistry 同语义 ----
+  // 插件侧只**解析存储 + 打日志**（取词行为在引擎）；未知值不猜 ⇒ 按缺省 sequence。
+  // 容忍任何未名 `[bind]` 键（通用 `键 = 值` 解析已存储），绝不因 word-mode 报错/退回 legacy。
+  std::string word_mode = "sequence";
+  std::string wm_spec;
+  const bool word_mode_present = bind_value("word-mode", &wm_spec);
+  if (word_mode_present) {
+    wm_spec = TrimWs(wm_spec);
+    for (char& ch : wm_spec) {
+      if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+    }
+    if (wm_spec == "sequence" || wm_spec.empty()) {
+      word_mode = "sequence";
+    } else if (wm_spec == "select") {
+      word_mode = "select";
+    } else {
+      LogLine("[plugin] 表 [bind] word-mode=`%s` 未实现（只认 sequence/select）⇒ 按缺省 sequence",
+              wm_spec.c_str());
+    }
+  }
   // **K6 S4**：把"歌词选择 CC + 换算模式 + 减基"交给 GUI（点选换算的唯一来源 = `[bind]`；
   // 与引擎同规则：env > [bind] > 20，mode 缺省 linear）。GUI 只读这些值，不改转发。
   const int32_t mode_code = (mode == "direct") ? 1 : 0;
@@ -978,9 +1000,11 @@ void ApplyBindConfig(Plugin* self) {
 
   // ---- 启动日志（一眼看清插件侧最终生效值）----
   const char* cc_source = env_configured ? "env" : (bind_cc_present ? "[bind]" : "缺省");
-  LogLine("[plugin] 表 [bind] 插件侧激活：歌词选择 CC=%d（%s）｜cc-mode=%s｜cc-base=%d｜"
+  LogLine("[plugin] 表 [bind] 插件侧激活：歌词选择 CC=%d（%s）｜cc-mode=%s｜cc-base=%d｜word-mode=%s%s｜"
           "旋钮 CC=%d,%d,%d,%d（%s）%s",
-          effective_cc, cc_source, mode.c_str(), cc_base, ccs[0], ccs[1], ccs[2], ccs[3],
+          effective_cc, cc_source, mode.c_str(), cc_base, word_mode.c_str(),
+          word_mode_present ? "" : "（缺省）",
+          ccs[0], ccs[1], ccs[2], ccs[3],
           knobs_applied ? "[bind] knobs" : "默认", has_bind ? "" : "（无 [bind] 段）");
   if (effective_cc >= 0) {
     for (int i = 0; i < oulive::kGuiKnobCount; ++i) {
