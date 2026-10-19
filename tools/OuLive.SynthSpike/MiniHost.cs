@@ -64,7 +64,8 @@ internal static class MiniHost {
             string[] lyrics, string outWav, string workDir, int lookaheadMs = 0, string? engineExe = null,
             string synthK = "new", double movWindowMs = 0, double longReleaseMs = 0,
             string? lyricsFile = null, (int Cc, double Value, double AtMs)[]? ccEvents = null, int? ccEnv = null,
-            IReadOnlyList<NoteSpec>? injectedNotes = null) {
+            IReadOnlyList<NoteSpec>? injectedNotes = null, bool resetLyricsAfterWarmup = false,
+            IReadOnlyList<(string Key, string Value)>? envOverrides = null) {
         var result = new Result { Rate = rate };
         string exe = engineExe != null
             ? (Path.IsPathRooted(engineExe) ? engineExe : Path.Combine(root, engineExe))
@@ -112,6 +113,9 @@ internal static class MiniHost {
         psi.Environment.Remove("OULIVE_CC_LYRIC");
         if (lyricsFile != null) psi.Environment["OULIVE_LYRICS_FILE"] = lyricsFile;
         if (ccEnv is int ccEnvValue) psi.Environment["OULIVE_CC_LYRIC"] = ccEnvValue.ToString();
+        // **K6 S5**：诊断专用环境覆盖（例如 `OULIVE_PREROLL_MS` = 60/120 的预卷对照）。
+        if (envOverrides != null)
+            foreach (var (key, value) in envOverrides) psi.Environment[key] = value;
 
         using var proc = Process.Start(psi)!;
         var errBuf = new StringBuilder();
@@ -207,6 +211,13 @@ internal static class MiniHost {
                     }
                 }
                 ctl.Send(JsonSerializer.Serialize(new { type = "hello", id = "h0", token }));   // 时间线归零
+            }
+            // **K6 S5 诊断**：预热按音高顺序消耗歌词指针（`PickEntry` 在 note_on 即推进）⇒
+            // 需要"测量段从表首开始"时重发一次 `setLyrics`（引擎既有语义：`_lyricIndex = 0`；零协议新增）。
+            if (resetLyricsAfterWarmup && lyrics.Length > 0) {
+                var ls2 = lyrics.Select(x => new[] { x }).ToArray();
+                ctl.Send(JsonSerializer.Serialize(new {
+                    type = "setLyrics", id = "h2r", lines = ls2, keySwitchLow = -1, keySwitchHigh = -1 }));
             }
             shm.Playhead = 0;
             Prime(shm, block);

@@ -147,6 +147,14 @@ internal sealed class Options {
     /// <summary>`--k5-b3-report`：K5 B3 **NoteNumber 选择器 + 冲突校验仪器报**（K5-G3 数字矩阵）。</summary>
     public bool K5b3Report;
 
+    // ---------------- K6 §29 S5（诊断轮：LISTBOX 点选“音头裁剪感”机制定位）
+    /// <summary>`--k6s5round`：K6 S5 诊断仪器（顺位/点选/按住/连音四组场景，样本级 diff + 音头度量）。</summary>
+    public bool K6s5Round;
+    /// <summary>`--k6s5real`：K6 S5 真音源预卷对照（同词在 `OULIVE_PREROLL_MS`=60/120 下的音头）。</summary>
+    public bool K6s5Real;
+    /// <summary>`--k6s5real-words "あ,か,…"`：真要测的词（缺省 あ/か/* あ/- あ）。</summary>
+    public string? K6s5RealWords;
+
     /// <summary>`--k3b-step "wav,fromFrame,toFrame"` ×2：morph 窗谱步进对照（B3）。</summary>
     public string? K3bStepA, K3bStepB;
 
@@ -238,6 +246,8 @@ public static class Program {
         if (_opt.K3bStepA != null) return ReportK3b.Step(root, _opt.K3bStepA, _opt.K3bStepB!);
         if (_opt.K5b2Report) return ReportK5b2.Run(root, _opt);
         if (_opt.K5b3Report) return ReportK5b3.Run(root, _opt);
+        if (_opt.K6s5Round) return ReportK6s5.Run(root, _opt);
+        if (_opt.K6s5Real) return ReportK6s5.RunReal(root, _opt);
         if (_opt.K3bLive) return RunK3bLive(root);
         if (_opt.K3bpNotes != null) return ReportK3bp.Repro(root);
 
@@ -430,6 +440,9 @@ public static class Program {
                 case "--k5-b3-note": o.K5b3Note = Value("--k5-b3-note"); break;
                 case "--k5-b3-table": o.K5b3Table = Value("--k5-b3-table"); break;
                 case "--k5-b3-report": o.K5b3Report = true; break;
+                case "--k6s5round": o.K6s5Round = true; break;
+                case "--k6s5real": o.K6s5Real = true; break;
+                case "--k6s5real-words": o.K6s5RealWords = Value("--k6s5real-words"); break;
                 case "--k3bp-repro": o.K3bpNotes = Value("--k3bp-repro"); break;
                 case "--k3bp-notes": o.K3bpNotes = Value("--k3bp-notes"); break;
                 case "--k3bp-ms": o.K3bpMs = double.Parse(Value("--k3bp-ms") ?? "800"); break;
@@ -464,7 +477,7 @@ public static class Program {
         if (!o.Help && !o.Report && !o.ListAliases && !o.K1Report && !o.K1Ab && !o.K1Stats && !o.K1Ladder && !o.K1cProbe
             && !o.K1cContinuity && !o.K2Report && !o.K2Ab && !o.K3DriverSelfTest && !o.K3bReport && !o.K3bLive
             && !o.K4aReport && !o.K4aAb && !o.K4aAbTension3x && o.K4aDumpFrameAp == null
-            && !o.K5b2Report && !o.K5b3Report
+            && !o.K5b2Report && !o.K5b3Report && !o.K6s5Round && !o.K6s5Real
             && o.Legato == null && o.ConvertStereoIn == null && o.K3bStepA == null && o.K3bpNotes == null) {
             if (o.Synth is not ("classic" or "pulse" or "harmonic")) {
                 throw new ArgumentException("必须指定 --synth {classic,pulse,harmonic}");
@@ -632,6 +645,10 @@ public static class Program {
           --k5-b3-report         K5 B3：NoteNumber→表下标选择器 + keyswitch 冲突校验仪器报（K5-G3 数字矩阵）
           --k5-b3-note "<tone>[@<ms>[+<len>]][,...]"  K5 B3：注入选择器音符（不进预热；note-sound=0 也能测）
           --k5-b3-table <path>   K5 B3：给引擎子进程的 OULIVE_LYRICS_FILE（引擎自读 [bind] note=…）
+          --k6s5round            K6 §29 S5：点选“音头裁剪感”诊断仪器（顺位/点选/按住/连音/独立全渲染；
+                                 样本级 diff + 前 120 ms RMS/包络/互相关；产物 artifacts/k6s5/）
+          --k6s5real              K6 §29 S5：真音源预卷对照（同词 OULIVE_PREROLL_MS=60/120 的音头）
+              --k6s5real-words "あ,か,…"          要测的词（缺省 あ/か/さ/す）
           --k3b-step "wav,from,to" "wav,from,to"    K3b/B3：morph 窗谱步进对照（K2 裁K2-3 口径）
           --k3bp-repro "aliasA:toneA,aliasB:toneB"  K3bp-2：A#→清音谷→G# 两音链**离线复现**（build=BuildChain，核=harmonic+ampSqrt，窗=80ms）
               --k3bp-ms <ms>             两音符长度（默认 800）
